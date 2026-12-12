@@ -1,29 +1,27 @@
 // ============================================================================
-// Unified Set Availability - Decoupled Lookback - BATCHED FULL OUTPUT
+// 256 x 12 tile: the batched Jaccard kernel before the 512 x 15 tile of
+// set_availability_decoupled_lookback_batched_perpair_opmode.wgsl. Kept for comparison runs.
 //
-// Variant of batched lookback that writes BOTH per-pair counts AND
-// intersection elements to output buffers. Used by ECLAT v2 where
-// tidsets must stay on GPU for the next level.
+// Unified Set Availability - Decoupled Lookback - BATCHED PER-PAIR COUNT (OP_MODE)
 //
-// Output elements are written to a flat output[] array using global
-// prefix sum offsets. Per-pair counts go to pairCounts[pairId].
+// Supports all 4 set operations via OP_MODE (replaceable by setOpMode()).
+// Used by batched Jaccard similarity: run once with OP_MODE=0 (intersection),
+// once with OP_MODE=2 (union), share DPI results.
 // ============================================================================
 
 const OP_MODE: u32 = 0u;
 
 // ============================================================================
-// Bindings (9 total)
+// Bindings (7 total)
 // ============================================================================
 @group(0) @binding(0) var<storage, read> keysA: array<u32>;
 @group(0) @binding(1) var<storage, read> keysB: array<u32>;
 @group(0) @binding(2) var<storage, read> dpi: array<u32>;
 @group(0) @binding(3) var<storage, read_write> state: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> pairCounts: array<u32>;
-@group(0) @binding(5) var<storage, read_write> output: array<u32>;
-@group(0) @binding(6) var<storage, read> wgInfo: array<u32>;
-@group(0) @binding(7) var<storage, read> pairIdPerWg: array<u32>;
-@group(0) @binding(8) var<storage, read> pairOutputOffsetPerWg: array<u32>;
-@group(0) @binding(9) var<uniform> totalWg_uniform: u32;
+@group(0) @binding(5) var<storage, read> wgInfo: array<u32>;
+@group(0) @binding(6) var<storage, read> pairIdPerWg: array<u32>;
+@group(0) @binding(7) var<uniform> totalWg_uniform: u32;
 
 // ============================================================================
 // Constants
@@ -214,22 +212,21 @@ fn balanced_path_local(a_count: u32, b_start: u32, b_count: u32, diag: i32) -> v
 }
 
 // ============================================================================
-// Serial Set Operation - intersection, with result storage for scatter
-// Returns commit bitmask. Stores results in arrays for later scatter.
+// Serial Set Operation - count only, respects OP_MODE
+//   0 = intersection, 1 = difference, 2 = union, 3 = sym_difference
 // ============================================================================
-fn serial_intersection(
+fn serial_set_operation_count(
     a_begin: u32,
     a_end: u32,
     b_begin: u32,
     b_end: u32,
     star: u32,
     b_adjust: u32,
-    extended: bool,
-    results: ptr<function, array<u32, 12>>
+    extended: bool
 ) -> u32 {
-    var commit: u32 = 0u;
     var a_idx = a_begin;
     var b_idx = b_begin;
+    var count: u32 = 0u;
 
     var end_diag = i32(a_begin) + i32(b_begin) + i32(VT) - i32(star) - i32(b_adjust);
     if (!extended) {
@@ -252,13 +249,12 @@ fn serial_intersection(
         let pA = a_key < b_key;
         let pB = b_key < a_key;
 
-        // Intersection: always output a_key
-        (*results)[i] = a_key;
-
-        // Commit when equal (pA == pB, both false)
-        if (pA == pB) {
-            commit |= (1u << i);
-        }
+        var do_emit: bool;
+        if (OP_MODE == 0u) { do_emit = (pA == pB); }
+        else if (OP_MODE == 1u) { do_emit = pA; }
+        else if (OP_MODE == 2u) { do_emit = true; }
+        else { do_emit = (pA != pB); }
+        if (do_emit) { count += 1u; }
 
         a_idx += select(0u, 1u, !pB);
         b_idx += select(0u, 1u, !pA);
@@ -266,7 +262,7 @@ fn serial_intersection(
         b_key = select(b_key, keys_shared[b_idx + 1u], !pA);
     }
 
-    return commit;
+    return count;
 }
 
 // ============================================================================
@@ -438,21 +434,17 @@ fn decoupled_lookback_batched_kernel(
     let b0tid = u32(max(0, b0tid_true));
 
     // ========================================================================
-    // Step 4: Serial intersection (with result storage)
+    // Step 4: Serial intersection count (no output write)
     // ========================================================================
-    var results: array<u32, 12>;
-
-    let commit = serial_intersection(
+    let local_count = serial_set_operation_count(
         a0tid, a_count2,
         b_start + b0tid, b_start + b_count2,
-        star, b_adjust, extended,
-        &results
+        star, b_adjust, extended
     );
 
     // ========================================================================
     // Step 5: Workgroup exclusive scan
     // ========================================================================
-    let local_count = countOneBits(commit);
     var wg_total: u32 = 0u;
     let local_offset = workgroup_exclusive_scan_with_total(tid, local_count, &wg_total);
 
@@ -471,26 +463,5 @@ fn decoupled_lookback_batched_kernel(
             pairCounts[pairIdPerWg[block]] = pairTotal;
         }
     }
-    workgroupBarrier();
-
-    // ========================================================================
-    // Step 7: Scatter results to output - Unrolled (VT=12)
-    // pairOutputOffset shifts each pair's output to its reserved region
-    // ========================================================================
-    let pair_output_offset = pairOutputOffsetPerWg[block];
-    let global_offset = pair_output_offset + wg_exclusive_prefix + local_offset;
-    var write_pos = global_offset;
-
-    if ((commit & 0x01u) != 0u) { output[write_pos] = results[0]; write_pos++; }
-    if ((commit & 0x02u) != 0u) { output[write_pos] = results[1]; write_pos++; }
-    if ((commit & 0x04u) != 0u) { output[write_pos] = results[2]; write_pos++; }
-    if ((commit & 0x08u) != 0u) { output[write_pos] = results[3]; write_pos++; }
-    if ((commit & 0x10u) != 0u) { output[write_pos] = results[4]; write_pos++; }
-    if ((commit & 0x20u) != 0u) { output[write_pos] = results[5]; write_pos++; }
-    if ((commit & 0x40u) != 0u) { output[write_pos] = results[6]; write_pos++; }
-    if ((commit & 0x80u) != 0u) { output[write_pos] = results[7]; write_pos++; }
-    if ((commit & 0x100u) != 0u) { output[write_pos] = results[8]; write_pos++; }
-    if ((commit & 0x200u) != 0u) { output[write_pos] = results[9]; write_pos++; }
-    if ((commit & 0x400u) != 0u) { output[write_pos] = results[10]; write_pos++; }
-    if ((commit & 0x800u) != 0u) { output[write_pos] = results[11]; write_pos++; }
+    // No Step 7 (scatter) needed - we only count, don't write elements
 }

@@ -7,7 +7,12 @@
         "allowJs": true,
         "moduleResolution": "Node",
         "sourceMap": true,
-        "typeRoots": [ "./node_modules/@webgpu/types", "./node_modules/@types"]
-    }
+        "typeRoots": [
+            "./node_modules/@webgpu/types",
+            "./node_modules/@types"
+        ]
+    },
+    "include": [
+        "src"
+    ]
 }
-

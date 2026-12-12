@@ -2,8 +2,11 @@ import TimestampQueryManager from './TimestampQueryManager';
 import { BatchedFullOutputCounter } from './applications/eclat/batched_fulloutput_counter';
 import { InPlaceChunk, InPlaceFullOutputCounter, PAIR_INFO_STRIDE } from './applications/eclat/inplace_fulloutput_counter';
 import { BatchedJaccardCounter } from './applications/jaccard_genome/batched_jaccard_counter';
+import { LookbackTile, selectLookbackTile } from './balanced_path/common/not_by_key/two_phase_pipeline';
 
-const NV = 256 * 12;
+// Keys per workgroup of the ECLAT v2 kernels (batched_fulloutput_counter.ts), which keep the 256 x 12 tile.
+// The Jaccard and in-place ECLAT kernels use this.tile.nv.
+const LEGACY_NV = 256 * 12;
 const WG_INFO_STRIDE = 8;
 const DEFAULT_MAX_CHUNK_INPUT_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_GPU_BYTES_COUNTS = 256 * 1024 * 1024;
@@ -239,6 +242,8 @@ export class WebGPUBatchedSets {
     private jaccardCounter: BatchedJaccardCounter;
     private fullOutputCounter: BatchedFullOutputCounter;
     private inPlaceCounter: InPlaceFullOutputCounter;
+    /** Tile of the Jaccard and in-place ECLAT kernels on this device. */
+    readonly tile: LookbackTile;
     private emptySetOwner: GPUSetBufferOwner | null = null;
     private outputPool = new OutputBufferPool();
     // First GPU error reported by the device-level listener. The in-place path checks it after each submission
@@ -248,7 +253,8 @@ export class WebGPUBatchedSets {
     // device-level listener above is checked instead. An interleaved A/B on the RTX 3060 showed no e2e difference.
     private readonly inPlaceErrorScopes: boolean;
 
-    constructor(device: GPUDevice, options: { inPlaceErrorScopes?: boolean } = {}) {
+    /** options.tile overrides the device's tile (parseTileParam), for comparison runs. */
+    constructor(device: GPUDevice, options: { inPlaceErrorScopes?: boolean; tile?: LookbackTile } = {}) {
         this.device = device;
         this.inPlaceErrorScopes = options.inPlaceErrorScopes ?? true;
         device.addEventListener('uncapturederror', event => {
@@ -256,9 +262,10 @@ export class WebGPUBatchedSets {
                 this.uncapturedGpuError = (event as GPUUncapturedErrorEvent).error;
             }
         });
-        this.jaccardCounter = new BatchedJaccardCounter(device, new TimestampQueryManager(device, 8));
+        this.tile = options.tile ?? selectLookbackTile(device.limits);
+        this.jaccardCounter = new BatchedJaccardCounter(device, new TimestampQueryManager(device, 8), this.tile);
         this.fullOutputCounter = new BatchedFullOutputCounter(device, new TimestampQueryManager(device, 8));
-        this.inPlaceCounter = new InPlaceFullOutputCounter(device);
+        this.inPlaceCounter = new InPlaceFullOutputCounter(device, this.tile);
     }
 
     /** Destroys the output buffers that disposed in-place results returned to the pool. Call at the end of a run. */
@@ -372,7 +379,7 @@ export class WebGPUBatchedSets {
 
         for (const chunkPairs of chunks) {
             const prepT0 = performance.now();
-            const batch = this.prepareCountsBatch(chunkPairs);
+            const batch = this.prepareCountsBatch(chunkPairs, this.tile.nv);
             batchPrepMs += performance.now() - prepT0;
 
             const result = await this.runWithGpuErrorScopes(
@@ -453,7 +460,7 @@ export class WebGPUBatchedSets {
             while (end < gpuPairs.length) {
                 const pair = pairs[gpuPairs[end]];
                 if (pair.a.buffer !== bufA || pair.b.buffer !== bufB) break;
-                const numWg = this.getNumWorkgroups(pair);
+                const numWg = this.getNumWorkgroups(pair, this.tile.nv);
                 const nextWg = totalWg + numWg;
                 const nextDpi = totalDpiEntries + 2 * (numWg + 1);
                 if (end > start && (nextWg * WG_INFO_STRIDE * 4 > storageLimit || nextDpi * 4 > storageLimit)) break;
@@ -782,7 +789,7 @@ export class WebGPUBatchedSets {
 
         for (let i = 0; i < numPairs; i++) {
             const pair = pairs[start + i];
-            const numWg = this.getNumWorkgroups(pair);
+            const numWg = this.getNumWorkgroups(pair, this.tile.nv);
             pairOutputOffsets[i] = maxOutputSize;
             if (numWg > 0) {
                 const base = i * PAIR_INFO_STRIDE;
@@ -830,7 +837,7 @@ export class WebGPUBatchedSets {
         let metrics = this.createEmptyMetrics();
 
         for (let i = 0; i < pairs.length; i++) {
-            const nextMetrics = this.addPairToMetrics(metrics, pairs[i]);
+            const nextMetrics = this.addPairToMetrics(metrics, pairs[i], mode);
 
             if (!this.fitsInDeviceLimits(nextMetrics, mode, maxChunkInputBytes, maxChunkGpuBytes)) {
                 if (i === chunkStart) {
@@ -839,7 +846,7 @@ export class WebGPUBatchedSets {
 
                 chunks.push(pairs.slice(chunkStart, i));
                 chunkStart = i;
-                metrics = this.addPairToMetrics(this.createEmptyMetrics(), pairs[i]);
+                metrics = this.addPairToMetrics(this.createEmptyMetrics(), pairs[i], mode);
 
                 if (!this.fitsInDeviceLimits(metrics, mode, maxChunkInputBytes, maxChunkGpuBytes)) {
                     throw this.createChunkLimitError(i, pairs[i], mode, maxChunkInputBytes, maxChunkGpuBytes);
@@ -869,9 +876,10 @@ export class WebGPUBatchedSets {
 
     private addPairToMetrics<T extends { a: BatchedSetInput; b: BatchedSetInput }>(
         metrics: PairBatchMetrics,
-        pair: T
+        pair: T,
+        mode: 'counts' | 'output_cpu' | 'output_gpu'
     ): PairBatchMetrics {
-        const numWg = this.getNumWorkgroups(pair);
+        const numWg = this.getNumWorkgroups(pair, this.nvForMode(mode));
         return {
             numPairs: metrics.numPairs + 1,
             totalALen: metrics.totalALen + this.getInputLength(pair.a),
@@ -922,7 +930,7 @@ export class WebGPUBatchedSets {
         maxChunkGpuBytes: number
     ): Error {
         const storageLimit = this.getStorageBufferLimit();
-        const estimatedGpuBytes = this.estimateChunkGpuBytes(this.addPairToMetrics(this.createEmptyMetrics(), pair), mode);
+        const estimatedGpuBytes = this.estimateChunkGpuBytes(this.addPairToMetrics(this.createEmptyMetrics(), pair, mode), mode);
         const opName = mode === 'counts' ? 'batchedIntersectionUnionCounts' : 'batchedIntersectionWithOutput';
         return new Error(
             `${opName}: pair ${pairIndex} exceeds batching limits ` +
@@ -975,12 +983,17 @@ export class WebGPUBatchedSets {
         return input.byteLength;
     }
 
-    private getNumWorkgroups<T extends { a: BatchedSetInput; b: BatchedSetInput }>(pair: T): number {
-        if (this.getInputLength(pair.a) === 0 || this.getInputLength(pair.b) === 0) return 0;
-        return Math.ceil((this.getInputLength(pair.a) + this.getInputLength(pair.b)) / NV);
+    /** Keys per workgroup of the kernels a mode runs: Jaccard counts use this.tile, the ECLAT v2 output modes the 256 x 12 tile. */
+    private nvForMode(mode: 'counts' | 'output_cpu' | 'output_gpu'): number {
+        return mode === 'counts' ? this.tile.nv : LEGACY_NV;
     }
 
-    private prepareBatchMetadata<T extends { a: BatchedSetInput; b: BatchedSetInput }>(pairs: T[]): BatchMetadata {
+    private getNumWorkgroups<T extends { a: BatchedSetInput; b: BatchedSetInput }>(pair: T, nv: number): number {
+        if (this.getInputLength(pair.a) === 0 || this.getInputLength(pair.b) === 0) return 0;
+        return Math.ceil((this.getInputLength(pair.a) + this.getInputLength(pair.b)) / nv);
+    }
+
+    private prepareBatchMetadata<T extends { a: BatchedSetInput; b: BatchedSetInput }>(pairs: T[], nv: number): BatchMetadata {
         let totalALen = 0;
         let totalBLen = 0;
         let totalWg = 0;
@@ -991,7 +1004,7 @@ export class WebGPUBatchedSets {
         for (const pair of pairs) {
             const aLen = this.getInputLength(pair.a);
             const bLen = this.getInputLength(pair.b);
-            const numWg = this.getNumWorkgroups(pair);
+            const numWg = this.getNumWorkgroups(pair, nv);
             if (numWg === 0) {
                 metas.push({ aStart: 0, aLen, bStart: 0, bLen, numWg: 0, stateOffset: 0, dpiOffset: 0 });
                 continue;
@@ -1046,8 +1059,8 @@ export class WebGPUBatchedSets {
         return { wgInfo, pairIdPerWg };
     }
 
-    private prepareCountsBatch(pairs: BatchedSetPair[]): CountsBatchLayout {
-        const metadata = this.prepareBatchMetadata(pairs);
+    private prepareCountsBatch(pairs: BatchedSetPair[], nv: number): CountsBatchLayout {
+        const metadata = this.prepareBatchMetadata(pairs, nv);
         const keysA = new Uint32Array(Math.max(metadata.totalALen, 1));
         const keysB = new Uint32Array(Math.max(metadata.totalBLen, 1));
         const { wgInfo, pairIdPerWg } = this.createWorkgroupMetadata(
@@ -1070,7 +1083,7 @@ export class WebGPUBatchedSets {
     }
 
     private prepareFullOutputBatch(pairs: BatchedSetPair[]): FullOutputBatchLayout {
-        const countsBatch = this.prepareCountsBatch(pairs);
+        const countsBatch = this.prepareCountsBatch(pairs, LEGACY_NV);
         const pairOutputOffsets: number[] = [];
         let maxOutputSize = 0;
 
@@ -1083,7 +1096,7 @@ export class WebGPUBatchedSets {
 
         let globalWgIdx = 0;
         for (let pairId = 0; pairId < pairs.length; pairId++) {
-            const numWg = this.getNumWorkgroups(pairs[pairId]);
+            const numWg = countsBatch.metas[pairId].numWg;
             for (let wg = 0; wg < numWg; wg++) {
                 pairOutputOffsetPerWg[globalWgIdx] = pairOutputOffsets[pairId];
                 globalWgIdx++;
@@ -1099,7 +1112,7 @@ export class WebGPUBatchedSets {
     }
 
     private prepareFullOutputGPUChunkLayout(pairs: BatchedGPUSetPair[]): FullOutputGPUChunkLayout {
-        const metadata = this.prepareBatchMetadata(pairs);
+        const metadata = this.prepareBatchMetadata(pairs, LEGACY_NV);
         const { wgInfo, pairIdPerWg } = this.createWorkgroupMetadata(
             metadata.metas,
             metadata.numPairs,

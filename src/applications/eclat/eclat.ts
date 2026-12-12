@@ -8,6 +8,7 @@
  */
 
 import { GPUSetHandle, WebGPUBatchedSets } from '../../webgpu_batched_sets';
+import { parseTileParam } from '../../balanced_path/common/not_by_key/two_phase_pipeline';
 
 const ECLAT_MAX_CHUNK_GPU_BYTES = 64 * 1024 * 1024;
 
@@ -438,7 +439,10 @@ export async function runEclatInPlaceTest(device: GPUDevice, params: URLSearchPa
     // Per-submission error scopes are on by default (paper results). ?scopes=0 turns them off (diagnostic A/B only).
     const inPlaceErrorScopes = params.get('scopes') !== '0';
     console.log(`[eclat] per-submission error scopes: ${inPlaceErrorScopes}`);
-    const batchedSets = new WebGPUBatchedSets(device, { inPlaceErrorScopes });
+    // ?tile=256x12|256|512 overrides the in-place kernels' tile (comparison runs only).
+    const batchedSets = new WebGPUBatchedSets(device, { inPlaceErrorScopes, tile: parseTileParam(params.get('tile')) });
+    const tileName = `${batchedSets.tile.nt}x${batchedSets.tile.vt}`;
+    console.log(`[eclat] in-place kernel tile ${tileName}`);
 
     for (const name of datasetNames) {
         const ds = ECLAT_DATASETS[name];
@@ -500,7 +504,8 @@ export async function runEclatInPlaceTest(device: GPUDevice, params: URLSearchPa
                     ` | pair list ${mean(t => t.pairMapMs ?? 0).toFixed(1)} ms (outside the call)`);
                 console.log(`    end-to-end ${e2e.mean.toFixed(1)} ms (std ${e2e.std.toFixed(1)}, min ${e2e.min.toFixed(1)}, max ${e2e.max.toFixed(1)})`);
                 console.log(`[eclat-result] ${JSON.stringify({
-                    dataset: name, impl, match, itemsets: lastFrequent.size, cpuItemsets: cpuFrequent.size,
+                    dataset: name, impl, tile: impl === 'inplace' ? tileName : '256x12', match,
+                    itemsets: lastFrequent.size, cpuItemsets: cpuFrequent.size,
                     chunks: last.chunkCount, submits: last.submitCount,
                     dpiMs: mean(t => t.totalDpiMs), lookbackMs: mean(t => t.totalLookbackMs),
                     kernelMs: kernel, e2eMs: e2e,
@@ -511,6 +516,8 @@ export async function runEclatInPlaceTest(device: GPUDevice, params: URLSearchPa
                         handles: mean(t => t.handlesMs ?? 0), results: mean(t => t.resultsMs ?? 0),
                     },
                     e2eRuns: timings.map(t => t.endToEndMs),
+                    kernelRuns: timings.map(t => t.totalGpuKernelMs),
+                    dpiRuns: timings.map(t => t.totalDpiMs), lookbackRuns: timings.map(t => t.totalLookbackMs),
                 })}`);
             }
         } catch (error) {

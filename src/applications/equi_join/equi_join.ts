@@ -12,7 +12,7 @@
  */
 
 import TimestampQueryManager from '../../TimestampQueryManager';
-import { setOpMode, loadUint32ArrayFromBin, setIntersectionCPUByKey } from '../../utils';
+import { setOpMode, loadUint32ArrayFromBin, setIntersectionCPUByKey, dpiSubgroupSize } from '../../utils';
 
 async function loadRawUint32Array(url: string): Promise<Uint32Array> {
     const resp = await fetch(url);
@@ -176,7 +176,7 @@ export class EquiJoin {
         });
 
         // Dispatch sizes
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);

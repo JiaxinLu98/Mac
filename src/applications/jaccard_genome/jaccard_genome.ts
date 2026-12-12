@@ -21,6 +21,7 @@
  */
 
 import { WebGPUBatchedSets } from '../../webgpu_batched_sets';
+import { parseTileParam } from '../../balanced_path/common/not_by_key/two_phase_pipeline';
 
 // --- Load k-mer binary files ---
 
@@ -96,7 +97,10 @@ export async function runJaccardGenomeTest(device: GPUDevice): Promise<void> {
     console.log('  DPI once + Lookback twice (intersection + union) per batch');
     console.log('========================================================================\n');
 
-    const batchedSets = new WebGPUBatchedSets(device);
+    // ?tile=256x12|256|512 overrides the kernels' tile (comparison runs only).
+    const batchedSets = new WebGPUBatchedSets(device, { tile: parseTileParam(params.get('tile')) });
+    const tileName = `${batchedSets.tile.nt}x${batchedSets.tile.vt}`;
+    console.log(`  Kernel tile ${tileName}`);
 
     console.log('  Loading genome k-mer sets...');
     const datas: Uint32Array[] = [];
@@ -186,7 +190,7 @@ export async function runJaccardGenomeTest(device: GPUDevice): Promise<void> {
         ];
         for (const [label, key] of segments) console.log(`    ${label.padEnd(9)}${formatStats(column(key))}`);
         console.log(`[jaccard-result] ${JSON.stringify({
-            impl: 'webgpu', variant, warmup: numWarmup, runs: runs.length, pass: passed[variant], chunks: chunkCount,
+            impl: 'webgpu', variant, tile: tileName, warmup: numWarmup, runs: runs.length, pass: passed[variant], chunks: chunkCount,
             breakdown_sync: breakdown,
             e2e_ms: column('e2eMs'), kernel_ms: column('kernelMs'), dpi_ms: column('dpiMs'),
             intersection_ms: column('intersectionMs'), union_ms: column('unionMs'),

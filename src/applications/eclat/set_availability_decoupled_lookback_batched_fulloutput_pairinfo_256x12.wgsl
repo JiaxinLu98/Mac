@@ -1,4 +1,7 @@
 // ============================================================================
+// 256 x 12 tile: the ECLAT (applications/eclat/eclat.ts, in-place path) kernel before the 512 x 15 tile of
+// set_availability_decoupled_lookback_batched_fulloutput_pairinfo.wgsl. Kept for comparison runs.
+//
 // Unified Set Availability - Decoupled Lookback - BATCHED FULL OUTPUT
 //
 // Variant of batched lookback that writes BOTH per-pair counts AND

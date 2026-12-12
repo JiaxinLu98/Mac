@@ -7,9 +7,11 @@
  */
 
 import TimestampQueryManager from '../../TimestampQueryManager';
-import { setOpMode } from '../../utils';
 import batchedDpiShader from '../../balanced_path/common/balanced_path_batched.wgsl';
 import lookbackShaderBase from './set_availability_decoupled_lookback_batched_perpair_opmode.wgsl';
+import lookbackShader256x12 from './set_availability_decoupled_lookback_batched_perpair_opmode_256x12.wgsl';
+import { setOpMode, dpiSubgroupSize } from '../../utils';
+import { LookbackTile, LOOKBACK_VT, setDpiNv, tileKernelCode } from '../../balanced_path/common/not_by_key/two_phase_pipeline';
 
 const MAXWORKGROUP = 65535;
 const DPI_WG_SIZE = 256;
@@ -25,9 +27,16 @@ export class BatchedJaccardCounter {
     private unionPipeline: GPUComputePipeline;
     private lookbackBindGroupLayout: GPUBindGroupLayout;
 
-    constructor(device: GPUDevice, tsm: TimestampQueryManager) {
+    /**
+     * tile: the Lookback kernel's tile (selectLookbackTile); workgroups of a pair = ceil((|A| + |B|) / tile.nv).
+     * LEGACY_TILE (256 x 12) runs the kernel before the 512 x 15 tile, for comparison runs.
+     */
+    constructor(device: GPUDevice, tsm: TimestampQueryManager, tile: LookbackTile) {
         this.device = device;
         this.tsm = tsm;
+        const lookbackCode = (opMode: number) => tile.vt === LOOKBACK_VT
+            ? tileKernelCode(lookbackShaderBase, tile, opMode)
+            : setOpMode(lookbackShader256x12, opMode);
 
         // DPI (shared, operation-independent)
         this.dpiBindGroupLayout = device.createBindGroupLayout({
@@ -45,7 +54,7 @@ export class BatchedJaccardCounter {
             label: 'BatchedJaccard DPI pipeline',
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.dpiBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: batchedDpiShader }),
+                module: device.createShaderModule({ label: 'BatchedJaccard DPI', code: setDpiNv(batchedDpiShader, tile) }),
                 entryPoint: 'compute_diagonals_batched'
             }
         });
@@ -72,7 +81,7 @@ export class BatchedJaccardCounter {
             label: 'BatchedJaccard intersection pipeline',
             layout: lookbackLayout,
             compute: {
-                module: device.createShaderModule({ code: setOpMode(lookbackShaderBase, 0) }),
+                module: device.createShaderModule({ label: 'BatchedJaccard intersection', code: lookbackCode(0) }),
                 entryPoint: 'decoupled_lookback_batched_kernel'
             }
         });
@@ -82,7 +91,7 @@ export class BatchedJaccardCounter {
             label: 'BatchedJaccard union pipeline',
             layout: lookbackLayout,
             compute: {
-                module: device.createShaderModule({ code: setOpMode(lookbackShaderBase, 2) }),
+                module: device.createShaderModule({ label: 'BatchedJaccard union', code: lookbackCode(2) }),
                 entryPoint: 'decoupled_lookback_batched_kernel'
             }
         });
@@ -184,7 +193,7 @@ export class BatchedJaccardCounter {
         });
 
         // Dispatch sizes
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(totalWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);
@@ -435,7 +444,7 @@ export class BatchedJaccardCounter {
         const interBindGroup = lookbackBindGroup(bufStateInter, bufCountsInter);
         const unionBindGroup = lookbackBindGroup(bufStateUnion, bufCountsUnion);
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const dpiBlocks = Math.ceil(totalWg / (DPI_WG_SIZE / subgroupSize));
         const dpiX = Math.min(dpiBlocks, MAXWORKGROUP);
         const dpiY = Math.ceil(dpiBlocks / MAXWORKGROUP);

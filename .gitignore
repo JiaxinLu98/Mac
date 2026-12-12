@@ -10,7 +10,9 @@ public/data/
 
 # Datasets fetched on the Mac (scripts/download_fimi.sh)
 public/fimi/
-eclat_cpp/data/
+
+# The Metal port, built on the Mac (metal_port/build_metal_mac.sh)
+metal_port/bin/
 
 # Experiment logs
 apple_logs/

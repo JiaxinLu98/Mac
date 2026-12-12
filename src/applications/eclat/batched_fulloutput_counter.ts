@@ -10,6 +10,7 @@
 import TimestampQueryManager from '../../TimestampQueryManager';
 import batchedDpiShader from '../../balanced_path/common/balanced_path_batched.wgsl';
 import batchedFullOutputShader from './set_availability_decoupled_lookback_batched_fulloutput.wgsl';
+import { dpiSubgroupSize } from '../../utils';
 
 const MAXWORKGROUP = 65535;
 const DPI_WG_SIZE = 256;
@@ -211,7 +212,7 @@ export class BatchedFullOutputCounter {
         });
 
         // Dispatch
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(totalWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);

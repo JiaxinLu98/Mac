@@ -10,7 +10,7 @@
  */
 
 import TimestampQueryManager from '../../TimestampQueryManager';
-import { setOpMode, setIntersectionCPUByKey } from '../../utils';
+import { setOpMode, setIntersectionCPUByKey, dpiSubgroupSize } from '../../utils';
 
 async function loadRawUint32Array(url: string): Promise<Uint32Array> {
     const resp = await fetch(url);
@@ -102,7 +102,7 @@ export async function runMultiWayJoinTest(device: GPUDevice): Promise<void> {
                 const aLen = aKeys.length, bLen = bKeys.length;
                 const numWg = Math.ceil((aLen + bLen) / NV);
                 const maxOut = Math.min(aLen, bLen);
-                const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+                const subgroupSize = dpiSubgroupSize(device);
                 const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
                 const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
 

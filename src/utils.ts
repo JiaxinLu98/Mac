@@ -682,3 +682,16 @@ export function countTrianglesCPU(
 
   return total;
 }
+
+// Subgroup size the DPI kernels run with. Each of their subgroups computes one diagonal, so the
+// dispatch is ceil(numWg / (256 / size)) and must not assume a smaller size than the real one.
+// Chrome only reports a range (subgroupMinSize/subgroupMaxSize; the RX 9070 XT under D3D12 reports
+// 32..128 and runs the DPI kernels with 64), so app.ts measures it at startup with sg_probe.ts.
+let measuredDpiSubgroupSize = 0;
+export function setDpiSubgroupSize(size: number): void {
+    measuredDpiSubgroupSize = size;
+}
+export function dpiSubgroupSize(device: GPUDevice): number {
+    const info = (device as any).adapterInfo;
+    return measuredDpiSubgroupSize || info?.subgroupMaxSize || info?.subgroupSize || 32;
+}

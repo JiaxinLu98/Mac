@@ -22,12 +22,15 @@
 
 import TimestampQueryManager from '../../../TimestampQueryManager';
 import * as utils from '../../../utils';
-import { setOpMode } from '../../../utils';
-import computeDiagonalsShader from '../balanced_path_biased.wgsl';
+import { gpuPreheat } from '../../../gpu_preheat';
 import countShaderBase from '../set_availability_count.wgsl';
 import writeShaderBase from './set_availability_write.wgsl';
 import { ExclusiveScanPipeline } from '../prefix_sum/exclusive_scan';
-import { TwoPhasePipelineTester, getMaxOutputSize, MAXWORKGROUP, NT, VT, NV, DPI_WG_SIZE } from './two_phase_pipeline';
+import {
+    TwoPhasePipelineTester, getMaxOutputSize, MAXWORKGROUP, DPI_WG_SIZE,
+    LookbackTile, selectLookbackTile, dpiShaderCode, tileKernelCode,
+} from './two_phase_pipeline';
+import { dpiSubgroupSize } from '../../../utils';
 
 const OP_NAMES = ['intersection', 'difference', 'union', 'sym_difference'] as const;
 type OpName = typeof OP_NAMES[number];
@@ -43,8 +46,10 @@ const CPU_FUNCTIONS: Record<OpName, (a: Uint32Array, b: Uint32Array) => Uint32Ar
 /**
  * 4-Phase Pipeline Tester (DPI -> Count -> Scan -> Write)
  */
-class FourPhasePipelineTester {
+export class FourPhasePipelineTester {
     private device: GPUDevice;
+    /** Tile of the Count and Write kernels on this device, the same as the 2-step Lookback kernel's. */
+    public readonly tile: LookbackTile;
     private timestampQueryManager: TimestampQueryManager;
     // GPU span of every timed run of the last run() call (first pass start to last pass end)
     public lastTotalTimes: number[] = [];
@@ -62,16 +67,19 @@ class FourPhasePipelineTester {
     private writeBindGroupLayout: GPUBindGroupLayout;
     private scanPipeline: ExclusiveScanPipeline;
 
-    constructor(device: GPUDevice, timestampQueryManager: TimestampQueryManager, label: string, opMode: number) {
+    /** tile overrides the device's tile (selectLookbackTile), for two_phase_validate.ts. */
+    constructor(device: GPUDevice, timestampQueryManager: TimestampQueryManager, label: string, opMode: number,
+                tile?: LookbackTile) {
         this.device = device;
         this.timestampQueryManager = timestampQueryManager;
         this.label = label;
         this.scanPipeline = new ExclusiveScanPipeline(device);
+        this.tile = tile ?? selectLookbackTile(device.limits);
 
-        // Count shader
-        const countShader = setOpMode(countShaderBase, opMode);
-        // Write shader
-        const writeShader = setOpMode(writeShaderBase, opMode);
+        // DPI, Count and Write shaders with this tile
+        const diagShader = dpiShaderCode(this.tile);
+        const countShader = tileKernelCode(countShaderBase, this.tile, opMode);
+        const writeShader = tileKernelCode(writeShaderBase, this.tile, opMode);
 
         // DPI bind group layout
         this.diagBindGroupLayout = device.createBindGroupLayout({
@@ -90,7 +98,7 @@ class FourPhasePipelineTester {
             label: `${label} DPI pipeline`,
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.diagBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: computeDiagonalsShader }),
+                module: device.createShaderModule({ label: `${label} DPI`, code: diagShader }),
                 entryPoint: 'compute_diagonals'
             }
         });
@@ -113,7 +121,7 @@ class FourPhasePipelineTester {
             label: `${label} Count kernel pipeline`,
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.countBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: countShader }),
+                module: device.createShaderModule({ label: `${label} Count`, code: countShader }),
                 entryPoint: 'count_availability'
             }
         });
@@ -137,7 +145,7 @@ class FourPhasePipelineTester {
             label: `${label} Write kernel pipeline`,
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.writeBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: writeShader }),
+                module: device.createShaderModule({ label: `${label} Write`, code: writeShader }),
                 entryPoint: 'write_availability'
             }
         });
@@ -147,9 +155,12 @@ class FourPhasePipelineTester {
         aKeys: Uint32Array,
         bKeys: Uint32Array,
         iterations: number,
-        warmup: number
+        warmup: number,
+        readOutput: boolean = false
     ): Promise<{
         totalCount: number;
+        /** The output of the last run, when readOutput is set. */
+        output?: Uint32Array;
         timing: {
             dpiMs: number;
             countMs: number;
@@ -171,7 +182,7 @@ class FourPhasePipelineTester {
             };
         }
 
-        const numWg = Math.ceil(total / NV);
+        const numWg = Math.ceil(total / this.tile.nv);
 
         // Create input buffers
         const bufferA = device.createBuffer({
@@ -214,7 +225,7 @@ class FourPhasePipelineTester {
         const dispatchX = Math.min(numWg, MAXWORKGROUP);
         const dispatchY = Math.ceil(numWg / MAXWORKGROUP);
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);
@@ -405,6 +416,19 @@ class FourPhasePipelineTester {
         this.lastTotalTimes = totalTimes;
         this.lastPhaseTimes = { dpi: dpiTimes, count: countTimes, scan: scanTimes, write: writeTimes };
 
+        let output: Uint32Array | undefined;
+        if (readOutput) {
+            const bytes = Math.max(totalCount, 1) * 4;
+            const outputReadback = device.createBuffer({ size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            const encoder = device.createCommandEncoder();
+            if (totalCount > 0) encoder.copyBufferToBuffer(bufferOutput, 0, outputReadback, 0, totalCount * 4);
+            device.queue.submit([encoder.finish()]);
+            await outputReadback.mapAsync(GPUMapMode.READ);
+            output = new Uint32Array(outputReadback.getMappedRange(0, bytes).slice(0, totalCount * 4));
+            outputReadback.unmap();
+            outputReadback.destroy();
+        }
+
         // Cleanup
         bufferA.destroy();
         bufferB.destroy();
@@ -420,6 +444,7 @@ class FourPhasePipelineTester {
 
         return {
             totalCount,
+            output,
             timing: {
                 dpiMs: avg(dpiTimes),
                 countMs: avg(countTimes),
@@ -556,7 +581,8 @@ export async function runUnifiedSingleOpTest(device: GPUDevice, opMode: number):
  * same inputs. Both are timed as the GPU span of the whole pipeline, from the start of its
  * first pass to the end of its last pass, recorded with timestamp queries. Every timed run
  * is printed in a [fusion-result] JSON line.
- * URL: ?app=fusion[&ops=0,2][&range=e2][&sizes=1,2,4,8,16,32,64,128][&w=10][&n=100]
+ * URL: ?app=fusion[&ops=0,2][&range=e2][&sizes=1,2,4,8,16,32,64,128][&w=10][&n=100][&ph=0]
+ * ph=<ms> runs that much unrelated GPU work before each pipeline of each size, as in ?app=micro.
  */
 export async function runFusionBenchmark(device: GPUDevice): Promise<void> {
     const params = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
@@ -565,6 +591,7 @@ export async function runFusionBenchmark(device: GPUDevice): Promise<void> {
     const sizes = (params.get('sizes') ?? '1,2,4,8,16,32,64,128').split(',');
     const NUM_WARMUP = parseInt(params.get('w') ?? '10', 10);
     const NUM_ITERATIONS = parseInt(params.get('n') ?? '100', 10);
+    const PREHEAT_MS = parseInt(params.get('ph') ?? '0', 10);
 
     const timestampQueryManager = new TimestampQueryManager(device, 16);
     if (!timestampQueryManager.timestampSupported) {
@@ -578,17 +605,19 @@ export async function runFusionBenchmark(device: GPUDevice): Promise<void> {
         const fourPhaseTester = new FourPhasePipelineTester(device, timestampQueryManager, `4P-${opName}`, opMode);
         const twoPhaseTester = new TwoPhasePipelineTester(device, timestampQueryManager, `2P-${opName}`, opMode);
         const cpuFn = CPU_FUNCTIONS[opName];
-        console.log(`\n--- FUSION ${opName.toUpperCase()} (${range}, ${NUM_WARMUP} warmup + ${NUM_ITERATIONS} runs) ---`);
+        console.log(`\n--- FUSION ${opName.toUpperCase()} (${range}, ${NUM_WARMUP} warmup + ${NUM_ITERATIONS} runs, ` +
+            `tile ${fourPhaseTester.tile.nt}x${fourPhaseTester.tile.vt} (4-step) and ${twoPhaseTester.tile.nt}x${twoPhaseTester.tile.vt} (2-step)) ---`);
 
         for (const size of sizes) {
             try {
                 const aKeys = await utils.loadUint32ArrayFromBin(`./data/A_${size}${range}.bin`);
                 const bKeys = await utils.loadUint32ArrayFromBin(`./data/B_${size}${range}.bin`);
 
+                await gpuPreheat(device, PREHEAT_MS);
                 const fourResult = await fourPhaseTester.run(aKeys, bKeys, NUM_ITERATIONS, NUM_WARMUP);
                 const fourRuns = fourPhaseTester.lastTotalTimes;
                 const fourPhases = fourPhaseTester.lastPhaseTimes;
-                const twoResult = await twoPhaseTester.run(aKeys, bKeys, NUM_ITERATIONS, NUM_WARMUP);
+                const twoResult = await twoPhaseTester.run(aKeys, bKeys, NUM_ITERATIONS, NUM_WARMUP, PREHEAT_MS);
                 const twoRuns = twoResult.runs.spanMs;
 
                 let check = fourResult.totalCount === twoResult.totalCount ? 'match' : 'MISMATCH';
@@ -600,7 +629,8 @@ export async function runFusionBenchmark(device: GPUDevice): Promise<void> {
                 console.log(`  ${size}M${range}: 4-step ${mean(fourRuns).toFixed(3)} ms, 2-step ${mean(twoRuns).toFixed(3)} ms, ` +
                     `speedup ${(mean(fourRuns) / mean(twoRuns)).toFixed(2)}x, count ${twoResult.totalCount}, ${check}`);
                 console.log(`[fusion-result] ${JSON.stringify({
-                    op: opName, dataset: `${size}${range}`, warmup: NUM_WARMUP, runs: twoRuns.length,
+                    op: opName, dataset: `${size}${range}`, tile: `${twoPhaseTester.tile.nt}x${twoPhaseTester.tile.vt}`,
+                    preheat_ms: PREHEAT_MS, warmup: NUM_WARMUP, runs: twoRuns.length,
                     count: twoResult.totalCount, check, four_step_ms: fourRuns, two_step_ms: twoRuns,
                     four_step_phases_ms: fourPhases,
                 })}`);
@@ -641,6 +671,7 @@ export async function run2PhaseOnlyTest(device: GPUDevice, opMode: number, sizes
         return;
     }
     const cpuFn = CPU_FUNCTIONS[opName];
+    console.log(`  Lookback tile ${twoPhaseTester.tile.nt}x${twoPhaseTester.tile.vt}\n`);
 
     console.log('  Dataset   | DPI(ms)    | Lookback(ms) | Total(ms)  | Output Count     | Match');
     console.log('  ----------|------------|--------------|------------|------------------|------');
@@ -678,7 +709,8 @@ export async function run2PhaseOnlyTest(device: GPUDevice, opMode: number, sizes
 
             console.log(`  ${ds} |${dpiCol} |${lbCol} |${totalCol} |${countCol} | ${matchStr}`);
             console.log(`[micro-result] ${JSON.stringify({
-                impl: 'webgpu', op: opName, dataset: `${size}${range}`, preheat_ms: PREHEAT_MS, warmup: NUM_WARMUP,
+                impl: 'webgpu', op: opName, dataset: `${size}${range}`, tile: `${twoPhaseTester.tile.nt}x${twoPhaseTester.tile.vt}`,
+                preheat_ms: PREHEAT_MS, warmup: NUM_WARMUP,
                 runs: result.runs.kernelMs.length, count: result.totalCount, check: matchStr,
                 dpi_ms: result.runs.dpiMs, lookback_ms: result.runs.lookbackMs,
                 kernel_ms: result.runs.kernelMs, span_ms: result.runs.spanMs,

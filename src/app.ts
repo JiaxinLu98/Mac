@@ -8,13 +8,17 @@ import { runTPCHQ12Test } from './applications/tpch_q12/tpch_q12';
 import { runEclatV2Test, runEclatInPlaceTest } from './applications/eclat/eclat';
 import { runJaccardGenomeTest } from './applications/jaccard_genome/jaccard_genome';
 import { runGatherBenchTest } from './applications/gather_bench/gather_bench'; // rebuttal experiment
-import { runReachingDefinitionsV0Test } from '../p3hpc/reaching_definitions/test_reaching_definitions'; // P3HPC
-import { runReachingDefinitionsRealTest } from '../p3hpc/reaching_definitions/test_reaching_definitions_real'; // P3HPC
-import { runReachingDefinitionsBatchedTest } from '../p3hpc/reaching_definitions/test_reaching_definitions_batched'; // P3HPC v1
-import { runRDBenchmark } from '../p3hpc/reaching_definitions/test_rd_benchmark'; // P3HPC benchmark + logging (v1/v2a/v2b)
-import { runRDV2Test } from '../p3hpc/reaching_definitions/test_rd_v2'; // P3HPC v2a/v2b validation
-import { runRDBitvectorTest } from '../p3hpc/reaching_definitions/test_rd_bitvector'; // P3HPC bitvector baseline validation
-import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_universe_sweep'; // P3HPC universe crossover sweep
+import { measureDpiSubgroupSize } from './sg_probe';
+import { setDpiSubgroupSize } from './utils';
+import { runTileAblationBenchmark } from './balanced_path/common/not_by_key/tile_ablation_bench'; // revision A4
+import { runTwoPhaseValidation } from './balanced_path/common/not_by_key/two_phase_validate'; // 512 x 15 tile check
+// (not in this package) import { runReachingDefinitionsV0Test } from '../p3hpc/reaching_definitions/test_reaching_definitions'; // P3HPC
+// (not in this package) import { runReachingDefinitionsRealTest } from '../p3hpc/reaching_definitions/test_reaching_definitions_real'; // P3HPC
+// (not in this package) import { runReachingDefinitionsBatchedTest } from '../p3hpc/reaching_definitions/test_reaching_definitions_batched'; // P3HPC v1
+// (not in this package) import { runRDBenchmark } from '../p3hpc/reaching_definitions/test_rd_benchmark'; // P3HPC benchmark + logging (v1/v2a/v2b)
+// (not in this package) import { runRDV2Test } from '../p3hpc/reaching_definitions/test_rd_v2'; // P3HPC v2a/v2b validation
+// (not in this package) import { runRDBitvectorTest } from '../p3hpc/reaching_definitions/test_rd_bitvector'; // P3HPC bitvector baseline validation
+// (not in this package) import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_universe_sweep'; // P3HPC universe crossover sweep
 
 (async () => {
     if (navigator.gpu === undefined) {
@@ -37,20 +41,27 @@ import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_univer
         architecture: adapterInfo?.architecture,
         device: adapterInfo?.device,
         description: adapterInfo?.description,
+        subgroupMinSize: adapterInfo?.subgroupMinSize,
+        subgroupMaxSize: adapterInfo?.subgroupMaxSize,
     }));
 	const supportsTimestampQueries = adapter?.features.has('timestamp-query');
     const supportsSubgroups = adapter?.features.has('subgroups' as GPUFeatureName);
     const requiredFeatures: GPUFeatureName[] = [];
     if (supportsTimestampQueries) requiredFeatures.push('timestamp-query');
     if (supportsSubgroups) requiredFeatures.push('subgroups' as GPUFeatureName);
+    // The 2-step Lookback kernel uses 512 invocations per workgroup and about 31 KB of workgroup
+    // memory where the adapter allows it (selectLookbackTile), above the defaults of 256 and 16 KB.
+    const requiredLimits: Record<string, number> = {
+        maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+        maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+        maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
+        maxBufferSize: adapter.limits.maxBufferSize,
+        maxComputeWorkgroupsPerDimension: adapter.limits.maxComputeWorkgroupsPerDimension,
+        maxComputeInvocationsPerWorkgroup: adapter.limits.maxComputeInvocationsPerWorkgroup,
+        maxComputeWorkgroupSizeX: adapter.limits.maxComputeWorkgroupSizeX,
+    };
     let gpuDeviceDesc = {
-        requiredLimits: {
-            maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
-            maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
-            maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
-            maxBufferSize: adapter.limits.maxBufferSize,
-            maxComputeWorkgroupsPerDimension: adapter.limits.maxComputeWorkgroupsPerDimension,
-        },
+        requiredLimits,
         requiredFeatures,
     };
     let device = await adapter.requestDevice(gpuDeviceDesc);
@@ -58,6 +69,13 @@ import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_univer
     console.log("maxBufferSize =", adapter.limits.maxBufferSize);
     console.log("maxStorageBufferBindingSize =", adapter.limits.maxStorageBufferBindingSize);
     console.log("subgroups =", supportsSubgroups ? "supported" : "NOT supported");
+    console.log("subgroupMinSize =", adapterInfo?.subgroupMinSize, "subgroupMaxSize =", adapterInfo?.subgroupMaxSize);
+    // The DPI dispatch depends on the subgroup size the driver picks, which the adapter does not report.
+    if (supportsSubgroups) {
+        const dpiSize = await measureDpiSubgroupSize(device);
+        setDpiSubgroupSize(dpiSize);
+        console.log("dpiSubgroupSize =", dpiSize, "(measured)");
+    }
 
     // ?app=eclat runs the ECLAT benchmark instead of the default experiment below.
     const urlParams = new URLSearchParams(window.location.search);
@@ -72,9 +90,27 @@ import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_univer
         console.log('[bench-done]');
         return;
     }
+    // ?app=two_step_validate[&sizes=1,16,64][&big=128][&tile=256][&scanfallback=1]: full-output check of the
+    // 2-step pipeline for all 4 operations (two_phase_validate.ts).
+    if (urlParams.get('app') === 'two_step_validate') {
+        await runTwoPhaseValidation(device, urlParams);
+        console.log('[bench-done]');
+        return;
+    }
+    // ?app=tile_ablation&sizes=128&ph=1000[&w=10&n=100]: Chrome side of the tile ablation (tile_ablation_bench.ts).
+    if (urlParams.get('app') === 'tile_ablation') {
+        await runTileAblationBenchmark(device, urlParams);
+        console.log('[bench-done]');
+        return;
+    }
     // ?app=fusion[&ops=0,2&range=e2&sizes=1,...,128&w=10&n=100]: 4-step vs 2-step pipeline.
     if (urlParams.get('app') === 'fusion') {
         await runFusionBenchmark(device);
+        console.log('[bench-done]');
+        return;
+    }
+    // ?app=sgprobe stops after the subgroup measurement above.
+    if (urlParams.get('app') === 'sgprobe') {
         console.log('[bench-done]');
         return;
     }
@@ -97,7 +133,7 @@ import { runRDUniverseSweep } from '../p3hpc/reaching_definitions/test_rd_univer
     // await runReachingDefinitionsBatchedTest(device);  // v1-gterm + v1 correctness, all datasets (needs dev server)
     // await runRDV2Test(device);  // v2a/v2b correctness, all datasets (needs dev server)
     // await runRDBitvectorTest(device);  // bitvector gterm + plain correctness (needs dev server)
-    await runRDBenchmark(device);  // benchmark + unified logging (?impl=v1,v1c,v2a,v2b,bv&n=10&w=2&ds=lua,...)
+    console.log('no ?app= given: use ?app=micro, ?app=fusion or ?app=eclat');
     // await runRDUniverseSweep(device);  // universe crossover sweep (?ds=sqlite3&groups=1,8,64,512,0&n=10&w=2)
     return;
 

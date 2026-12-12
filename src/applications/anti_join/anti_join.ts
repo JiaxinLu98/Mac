@@ -10,7 +10,7 @@
  */
 
 import TimestampQueryManager from '../../TimestampQueryManager';
-import { setOpMode, setDifferenceCPUByKey } from '../../utils';
+import { setOpMode, setDifferenceCPUByKey, dpiSubgroupSize } from '../../utils';
 
 async function loadRawUint32Array(url: string): Promise<Uint32Array> {
     const resp = await fetch(url);
@@ -126,7 +126,7 @@ class AntiJoin {
             { binding: 10, resource: { buffer: bufBLen } }, { binding: 11, resource: { buffer: bufNumWg } },
         ]});
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDX = Math.min(dpiBlocks, MAXWORKGROUP), dpiDY = Math.ceil(dpiBlocks / MAXWORKGROUP);

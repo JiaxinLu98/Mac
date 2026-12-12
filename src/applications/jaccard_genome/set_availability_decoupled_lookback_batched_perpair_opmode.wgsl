@@ -4,7 +4,15 @@
 // Supports all 4 set operations via OP_MODE (replaceable by setOpMode()).
 // Used by batched Jaccard similarity: run once with OP_MODE=0 (intersection),
 // once with OP_MODE=2 (union), share DPI results.
+//
+// Tile: NT = 512 invocations per workgroup, VT = 15 values per invocation, NV = 7680 keys,
+// the tile of the single-pair Lookback kernel
+// (balanced_path/common/not_by_key/set_availability_decoupled_lookback.wgsl), whose Steps 2 to 5
+// and lookback this kernel shares. The host sets NT to 256 where the device limits require it,
+// and gives the batched DPI shader this NV. Subgroups are taken to hold consecutive invocations.
 // ============================================================================
+
+enable subgroups;
 
 const OP_MODE: u32 = 0u;
 
@@ -23,42 +31,60 @@ const OP_MODE: u32 = 0u;
 // ============================================================================
 // Constants
 // ============================================================================
-const NT: u32 = 256u;
-const VT: u32 = 12u;
-const NV: u32 = NT * VT;
+const NT: u32 = 512u;           // Invocations per workgroup (the host may replace it by 256u)
+const VT: u32 = 15u;            // Values per invocation (the unrolled code below assumes 15)
+const NV: u32 = NT * VT;        // Keys per workgroup = 7680
+
+// Keys of A and B with their four sentinels, and the slack the serial merge may read past them.
+const KEYS_SIZE: u32 = NV + VT + 6u;
+// Subgroup totals of the workgroup scan: NT / subgroup size of them, for subgroups of 4 or more.
+const SCAN_SLOTS: u32 = NT / 4u;
 
 const STAR_MASK: u32 = 0x80000000u;
 const INDEX_MASK: u32 = 0x7FFFFFFFu;
 const MAX_DISPATCH_X: u32 = 65535u;
 const WG_INFO_STRIDE: u32 = 8u;  // same as batched DPI shader
 
+// Decoupled Lookback state flags
 const STATUS_NOT_READY: u32 = 0u;
 const STATUS_PARTIAL: u32 = 1u;
 const STATUS_INCLUSIVE: u32 = 2u;
+
+// State encoding: bits 31-30 = flag, bits 29-0 = value
 const STATUS_SHIFT: u32 = 30u;
 const VALUE_MASK: u32 = 0x3FFFFFFFu;
 
+// Sentinel values
 const POS_INF: u32 = 0xFFFFFFFFu;
 const NEG_INF: u32 = 0u;
 
 // ============================================================================
-// Shared Memory
+// Workgroup Memory Layout with Sentinels
 // ============================================================================
-var<workgroup> keys_shared: array<u32, 3090>;
+// keys_shared: A data + B data with sentinel slots
+//   keys_shared[0]                               = NEG_INF (A leading sentinel)
+//   keys_shared[1 .. a_count+1)                  = A data (offset +1)
+//   keys_shared[a_count+1]                       = POS_INF (A trailing sentinel)
+//   keys_shared[b_start]                         = NEG_INF (B leading sentinel)
+//   keys_shared[b_start+1 .. b_start+b_count+1)  = B data (offset +1)
+//   keys_shared[b_start+b_count+1]               = POS_INF (B trailing sentinel)
+var<workgroup> keys_shared: array<u32, KEYS_SIZE>;
+
+// Workgroup-level variables
 var<workgroup> wg_a0: u32;
-var<workgroup> wg_a1: u32;
 var<workgroup> wg_b0: u32;
-var<workgroup> wg_b1: u32;
 var<workgroup> wg_a_count: u32;
 var<workgroup> wg_b_count: u32;
 var<workgroup> wg_b_start: u32;
 var<workgroup> wg_extended: bool;
 var<workgroup> wg_bit0: u32;
-var<workgroup> shared_scan: array<u32, NT>;
-var<workgroup> wg_local_total: u32;
-var<workgroup> wg_exclusive_prefix: u32;
 
-// Per-pair info loaded from wgInfo
+var<workgroup> shared_scan: array<u32, SCAN_SLOTS>;
+// Result of one lookback round, double-buffered by round parity:
+// x = sum of the window up to the nearest inclusive predecessor, y = 1 if one was found.
+var<workgroup> wg_lookback_round: array<vec2<u32>, 2>;
+
+// Pair info of this workgroup
 var<workgroup> wg_pairAStart: u32;
 var<workgroup> wg_pairALen: u32;
 var<workgroup> wg_pairBStart: u32;
@@ -69,24 +95,48 @@ var<workgroup> wg_globalWgOffset: u32;
 var<workgroup> wg_dpiOffset: u32;
 
 // ============================================================================
-// State Pack/Unpack
+// State Pack/Unpack Functions
 // ============================================================================
 fn pack_state(flag: u32, value: u32) -> u32 {
     return (flag << STATUS_SHIFT) | (value & VALUE_MASK);
 }
+
 fn unpack_flag(packed: u32) -> u32 {
     return packed >> STATUS_SHIFT;
 }
+
 fn unpack_value(packed: u32) -> u32 {
     return packed & VALUE_MASK;
 }
 
+// ============================================================================
+// Helper: Convert 2D workgroup_id to 1D index
+// ============================================================================
 fn get_workgroup_index(wg_id: vec3<u32>) -> u32 {
     return wg_id.x + wg_id.y * MAX_DISPATCH_X;
 }
 
+// Lowest set lane of a subgroupBallot result (subgroups of up to 128), or sg_sz if none.
+fn ballot_find_first(ballot: vec4<u32>, sg_sz: u32) -> u32 {
+    if (ballot.x != 0u) {
+        return countTrailingZeros(ballot.x);
+    }
+    if (sg_sz > 32u && ballot.y != 0u) {
+        return 32u + countTrailingZeros(ballot.y);
+    }
+    if (sg_sz > 64u && ballot.z != 0u) {
+        return 64u + countTrailingZeros(ballot.z);
+    }
+    if (sg_sz > 96u && ballot.w != 0u) {
+        return 96u + countTrailingZeros(ballot.w);
+    }
+    return sg_sz;
+}
+
 // ============================================================================
-// DeviceLoad2ToShared - reads from keysA/keysB with pair offsets
+// DeviceLoad2ToShared: Cooperative loading with sentinels
+// Data is offset by +1 to make room for leading sentinel.
+// VT = 15 conditional loads per array at stride NT, unrolled.
 // ============================================================================
 fn device_load_2_to_shared(
     tid: u32,
@@ -96,45 +146,55 @@ fn device_load_2_to_shared(
     b_load_count: u32,
     b_shared_start: u32
 ) {
+    // Write sentinels (only invocation 0)
     if (tid == 0u) {
-        keys_shared[0] = NEG_INF;
-        keys_shared[a_load_count + 1u] = POS_INF;
-        keys_shared[b_shared_start] = NEG_INF;
-        keys_shared[b_shared_start + b_load_count + 1u] = POS_INF;
+        keys_shared[0] = NEG_INF;                        // A leading sentinel
+        keys_shared[a_load_count + 1u] = POS_INF;        // A trailing sentinel
+        keys_shared[b_shared_start] = NEG_INF;           // B leading sentinel
+        keys_shared[b_shared_start + b_load_count + 1u] = POS_INF;  // B trailing sentinel
     }
 
-    // Load A elements (keysA with pair offset)
+    // Load A elements, with +1 offset for the sentinel
     if (tid < a_load_count) { keys_shared[tid + 1u] = keysA[a_global_offset + tid]; }
-    if (tid + 256u < a_load_count) { keys_shared[tid + 257u] = keysA[a_global_offset + tid + 256u]; }
-    if (tid + 512u < a_load_count) { keys_shared[tid + 513u] = keysA[a_global_offset + tid + 512u]; }
-    if (tid + 768u < a_load_count) { keys_shared[tid + 769u] = keysA[a_global_offset + tid + 768u]; }
-    if (tid + 1024u < a_load_count) { keys_shared[tid + 1025u] = keysA[a_global_offset + tid + 1024u]; }
-    if (tid + 1280u < a_load_count) { keys_shared[tid + 1281u] = keysA[a_global_offset + tid + 1280u]; }
-    if (tid + 1536u < a_load_count) { keys_shared[tid + 1537u] = keysA[a_global_offset + tid + 1536u]; }
-    if (tid + 1792u < a_load_count) { keys_shared[tid + 1793u] = keysA[a_global_offset + tid + 1792u]; }
-    if (tid + 2048u < a_load_count) { keys_shared[tid + 2049u] = keysA[a_global_offset + tid + 2048u]; }
-    if (tid + 2304u < a_load_count) { keys_shared[tid + 2305u] = keysA[a_global_offset + tid + 2304u]; }
-    if (tid + 2560u < a_load_count) { keys_shared[tid + 2561u] = keysA[a_global_offset + tid + 2560u]; }
-    if (tid + 2816u < a_load_count) { keys_shared[tid + 2817u] = keysA[a_global_offset + tid + 2816u]; }
+    if (tid + NT < a_load_count) { keys_shared[tid + NT + 1u] = keysA[a_global_offset + tid + NT]; }
+    if (tid + 2u * NT < a_load_count) { keys_shared[tid + 2u * NT + 1u] = keysA[a_global_offset + tid + 2u * NT]; }
+    if (tid + 3u * NT < a_load_count) { keys_shared[tid + 3u * NT + 1u] = keysA[a_global_offset + tid + 3u * NT]; }
+    if (tid + 4u * NT < a_load_count) { keys_shared[tid + 4u * NT + 1u] = keysA[a_global_offset + tid + 4u * NT]; }
+    if (tid + 5u * NT < a_load_count) { keys_shared[tid + 5u * NT + 1u] = keysA[a_global_offset + tid + 5u * NT]; }
+    if (tid + 6u * NT < a_load_count) { keys_shared[tid + 6u * NT + 1u] = keysA[a_global_offset + tid + 6u * NT]; }
+    if (tid + 7u * NT < a_load_count) { keys_shared[tid + 7u * NT + 1u] = keysA[a_global_offset + tid + 7u * NT]; }
+    if (tid + 8u * NT < a_load_count) { keys_shared[tid + 8u * NT + 1u] = keysA[a_global_offset + tid + 8u * NT]; }
+    if (tid + 9u * NT < a_load_count) { keys_shared[tid + 9u * NT + 1u] = keysA[a_global_offset + tid + 9u * NT]; }
+    if (tid + 10u * NT < a_load_count) { keys_shared[tid + 10u * NT + 1u] = keysA[a_global_offset + tid + 10u * NT]; }
+    if (tid + 11u * NT < a_load_count) { keys_shared[tid + 11u * NT + 1u] = keysA[a_global_offset + tid + 11u * NT]; }
+    if (tid + 12u * NT < a_load_count) { keys_shared[tid + 12u * NT + 1u] = keysA[a_global_offset + tid + 12u * NT]; }
+    if (tid + 13u * NT < a_load_count) { keys_shared[tid + 13u * NT + 1u] = keysA[a_global_offset + tid + 13u * NT]; }
+    if (tid + 14u * NT < a_load_count) { keys_shared[tid + 14u * NT + 1u] = keysA[a_global_offset + tid + 14u * NT]; }
 
-    // Load B elements (keysB with pair offset)
+    // Load B elements, with +1 offset for the sentinel
     if (tid < b_load_count) { keys_shared[b_shared_start + tid + 1u] = keysB[b_global_offset + tid]; }
-    if (tid + 256u < b_load_count) { keys_shared[b_shared_start + tid + 257u] = keysB[b_global_offset + tid + 256u]; }
-    if (tid + 512u < b_load_count) { keys_shared[b_shared_start + tid + 513u] = keysB[b_global_offset + tid + 512u]; }
-    if (tid + 768u < b_load_count) { keys_shared[b_shared_start + tid + 769u] = keysB[b_global_offset + tid + 768u]; }
-    if (tid + 1024u < b_load_count) { keys_shared[b_shared_start + tid + 1025u] = keysB[b_global_offset + tid + 1024u]; }
-    if (tid + 1280u < b_load_count) { keys_shared[b_shared_start + tid + 1281u] = keysB[b_global_offset + tid + 1280u]; }
-    if (tid + 1536u < b_load_count) { keys_shared[b_shared_start + tid + 1537u] = keysB[b_global_offset + tid + 1536u]; }
-    if (tid + 1792u < b_load_count) { keys_shared[b_shared_start + tid + 1793u] = keysB[b_global_offset + tid + 1792u]; }
-    if (tid + 2048u < b_load_count) { keys_shared[b_shared_start + tid + 2049u] = keysB[b_global_offset + tid + 2048u]; }
-    if (tid + 2304u < b_load_count) { keys_shared[b_shared_start + tid + 2305u] = keysB[b_global_offset + tid + 2304u]; }
-    if (tid + 2560u < b_load_count) { keys_shared[b_shared_start + tid + 2561u] = keysB[b_global_offset + tid + 2560u]; }
-    if (tid + 2816u < b_load_count) { keys_shared[b_shared_start + tid + 2817u] = keysB[b_global_offset + tid + 2816u]; }
+    if (tid + NT < b_load_count) { keys_shared[b_shared_start + tid + NT + 1u] = keysB[b_global_offset + tid + NT]; }
+    if (tid + 2u * NT < b_load_count) { keys_shared[b_shared_start + tid + 2u * NT + 1u] = keysB[b_global_offset + tid + 2u * NT]; }
+    if (tid + 3u * NT < b_load_count) { keys_shared[b_shared_start + tid + 3u * NT + 1u] = keysB[b_global_offset + tid + 3u * NT]; }
+    if (tid + 4u * NT < b_load_count) { keys_shared[b_shared_start + tid + 4u * NT + 1u] = keysB[b_global_offset + tid + 4u * NT]; }
+    if (tid + 5u * NT < b_load_count) { keys_shared[b_shared_start + tid + 5u * NT + 1u] = keysB[b_global_offset + tid + 5u * NT]; }
+    if (tid + 6u * NT < b_load_count) { keys_shared[b_shared_start + tid + 6u * NT + 1u] = keysB[b_global_offset + tid + 6u * NT]; }
+    if (tid + 7u * NT < b_load_count) { keys_shared[b_shared_start + tid + 7u * NT + 1u] = keysB[b_global_offset + tid + 7u * NT]; }
+    if (tid + 8u * NT < b_load_count) { keys_shared[b_shared_start + tid + 8u * NT + 1u] = keysB[b_global_offset + tid + 8u * NT]; }
+    if (tid + 9u * NT < b_load_count) { keys_shared[b_shared_start + tid + 9u * NT + 1u] = keysB[b_global_offset + tid + 9u * NT]; }
+    if (tid + 10u * NT < b_load_count) { keys_shared[b_shared_start + tid + 10u * NT + 1u] = keysB[b_global_offset + tid + 10u * NT]; }
+    if (tid + 11u * NT < b_load_count) { keys_shared[b_shared_start + tid + 11u * NT + 1u] = keysB[b_global_offset + tid + 11u * NT]; }
+    if (tid + 12u * NT < b_load_count) { keys_shared[b_shared_start + tid + 12u * NT + 1u] = keysB[b_global_offset + tid + 12u * NT]; }
+    if (tid + 13u * NT < b_load_count) { keys_shared[b_shared_start + tid + 13u * NT + 1u] = keysB[b_global_offset + tid + 13u * NT]; }
+    if (tid + 14u * NT < b_load_count) { keys_shared[b_shared_start + tid + 14u * NT + 1u] = keysB[b_global_offset + tid + 14u * NT]; }
 }
 
 // ============================================================================
-// Local Balanced Path functions (identical to original - operate on shared memory)
+// Local Balanced Path - Binary Search with Sentinel Offset
+// Physical indices are +1 from logical indices.
 // ============================================================================
+
+// Standard lower_bound for A in workgroup memory (with sentinel offset)
 fn lower_bound_local_a(end_exclusive: u32, key: u32) -> u32 {
     var lo: u32 = 0u;
     var hi: u32 = end_exclusive;
@@ -145,6 +205,7 @@ fn lower_bound_local_a(end_exclusive: u32, key: u32) -> u32 {
     return lo;
 }
 
+// Standard lower_bound for B in workgroup memory (with sentinel offset)
 fn lower_bound_local_b(b_start: u32, end_exclusive: u32, key: u32) -> u32 {
     var lo: u32 = 0u;
     var hi: u32 = end_exclusive;
@@ -155,6 +216,7 @@ fn lower_bound_local_b(b_start: u32, end_exclusive: u32, key: u32) -> u32 {
     return lo;
 }
 
+// Upper_bound for B in workgroup memory (with sentinel offset)
 fn upper_bound_local_b(b_start: u32, range_begin: u32, range_end: u32, key: u32) -> u32 {
     var lo: u32 = range_begin;
     var hi: u32 = range_end;
@@ -165,6 +227,7 @@ fn upper_bound_local_b(b_start: u32, range_begin: u32, range_end: u32, key: u32)
     return lo;
 }
 
+// Basic MergePath search in workgroup memory (with sentinel offset)
 fn merge_path_local(a_count: u32, b_start: u32, b_count: u32, diag: u32) -> u32 {
     var lo: u32 = select(0u, diag - b_count, diag > b_count);
     var hi: u32 = min(diag, a_count);
@@ -172,17 +235,28 @@ fn merge_path_local(a_count: u32, b_start: u32, b_count: u32, diag: u32) -> u32 
         let mid = (lo + hi) >> 1u;
         let a_key = keys_shared[mid + 1u];
         let b_key = keys_shared[b_start + diag - mid];
-        if (a_key <= b_key) { lo = mid + 1u; } else { hi = mid; }
+        if (a_key <= b_key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
     return lo;
 }
 
+// Complete Balanced Path with adjustment (with sentinel offset)
 fn balanced_path_local(a_count: u32, b_start: u32, b_count: u32, diag: i32) -> vec2<u32> {
     let diag_u = u32(max(0, diag));
-    if (diag_u == 0u) { return vec2<u32>(0u, 0u); }
-    if (diag_u >= a_count + b_count) { return vec2<u32>(a_count, 0u); }
+
+    if (diag_u == 0u) {
+        return vec2<u32>(0u, 0u);
+    }
+    if (diag_u >= a_count + b_count) {
+        return vec2<u32>(a_count, 0u);
+    }
 
     let p = merge_path_local(a_count, b_start, b_count, diag_u);
+
     var a_index = p;
     var b_index = diag_u - p;
     var star: u32 = 0u;
@@ -201,10 +275,13 @@ fn balanced_path_local(a_count: u32, b_start: u32, b_count: u32, diag: i32) -> v
         let actual_b_run = b_run_end - b_start_run;
         b_advance = min(b_advance, actual_b_run);
         let a_advance = x_count - b_advance;
+
         let round_up = (a_advance == b_advance + 1u) && (b_advance < actual_b_run);
         star = select(0u, 1u, round_up);
+
         a_index = a_start + a_advance;
     }
+
     return vec2<u32>(a_index, star);
 }
 
@@ -263,72 +340,90 @@ fn serial_set_operation_count(
 }
 
 // ============================================================================
-// Workgroup Exclusive Scan
+// Workgroup Sum: subgroupAdd within every subgroup, then invocation 0 adds the
+// NT / sg_size subgroup totals. The result is valid in invocation 0.
 // ============================================================================
-fn workgroup_exclusive_scan_with_total(tid: u32, value: u32, total_ptr: ptr<function, u32>) -> u32 {
-    shared_scan[tid] = value;
-    workgroupBarrier();
-    for (var offset: u32 = 1u; offset < NT; offset *= 2u) {
-        var temp: u32 = 0u;
-        if (tid >= offset) { temp = shared_scan[tid - offset]; }
-        workgroupBarrier();
-        shared_scan[tid] += temp;
-        workgroupBarrier();
+fn workgroup_sum(tid: u32, value: u32, sg_lane: u32, sg_size: u32) -> u32 {
+    let sum = subgroupAdd(value);
+    let num_sg = NT / sg_size;
+    if (sg_lane == 0u) {
+        shared_scan[tid / sg_size] = sum;
     }
-    *total_ptr = shared_scan[NT - 1u];
-    if (tid == 0u) { return 0u; } else { return shared_scan[tid - 1u]; }
+    workgroupBarrier();
+
+    var total: u32 = 0u;
+    if (tid == 0u) {
+        for (var j: u32 = 0u; j < num_sg; j++) {
+            total += shared_scan[j];
+        }
+    }
+    return total;
 }
 
 // ============================================================================
-// Decoupled Lookback - bounded by pair's globalWgOffset
+// Decoupled Lookback within a pair: exclusive prefix of the pair's workgroup stateIdx,
+// which is not the pair's first workgroup (globalWgOffset)
+//
+// In each round, lane i of subgroup 0 reads predecessor stateIdx - 1 - i (minus the rounds
+// before). The pair's first workgroup stores an inclusive value, so the nearest inclusive
+// predecessor is never before globalWgOffset, and lanes past it read nothing. The subgroup sums
+// the values up to it. Called by every invocation, so that the subgroup operations and the
+// round's workgroupUniformLoad are in uniform control flow.
 // ============================================================================
-fn decoupled_lookback_batched(stateIdx: u32, globalWgOffset: u32, local_total: u32) -> u32 {
-    if (stateIdx == globalWgOffset) {
-        // First workgroup in this pair
-        atomicStore(&state[stateIdx], pack_state(STATUS_INCLUSIVE, local_total));
-        return 0u;
+fn decoupled_lookback_batched(stateIdx: u32, globalWgOffset: u32, local_total: u32, tid: u32, sg_lane: u32, sg_size: u32) -> u32 {
+    if (tid == 0u) {
+        atomicStore(&state[stateIdx], pack_state(STATUS_PARTIAL, local_total));
     }
 
-    atomicStore(&state[stateIdx], pack_state(STATUS_PARTIAL, local_total));
-
-    var lookback_id: i32 = i32(stateIdx) - 1;
     var running_sum: u32 = 0u;
+    var window: i32 = i32(stateIdx) - 1;
+    var round: u32 = 0u;
 
-    // Don't look back past this pair's boundary
-    while (lookback_id >= i32(globalWgOffset)) {
-        var predecessor_state: u32;
-        loop {
-            predecessor_state = atomicLoad(&state[u32(lookback_id)]);
-            let flag = unpack_flag(predecessor_state);
-            if (flag != STATUS_NOT_READY) { break; }
+    loop {
+        var pred = pack_state(STATUS_INCLUSIVE, 0u);
+        let idx = window - i32(sg_lane);
+        if (tid < sg_size && idx >= i32(globalWgOffset)) {
+            loop {
+                pred = atomicLoad(&state[u32(idx)]);
+                if (unpack_flag(pred) != STATUS_NOT_READY) {
+                    break;
+                }
+            }
         }
 
-        let flag = unpack_flag(predecessor_state);
-        let value = unpack_value(predecessor_state);
+        let ballot = subgroupBallot(unpack_flag(pred) == STATUS_INCLUSIVE);
+        let first = ballot_find_first(ballot, sg_size);
+        let value = select(0u, unpack_value(pred), sg_lane <= first);
+        let sum = subgroupAdd(value);
 
-        if (flag == STATUS_INCLUSIVE) {
-            running_sum += value;
+        let slot = round & 1u;
+        if (tid == 0u) {
+            wg_lookback_round[slot] = vec2<u32>(sum, select(0u, 1u, first < sg_size));
+        }
+        let result = workgroupUniformLoad(&wg_lookback_round[slot]);
+        running_sum += result.x;
+        if (result.y != 0u) {
             break;
-        } else {
-            running_sum += value;
-            lookback_id -= 1;
         }
+        window -= i32(sg_size);
+        round += 1u;
     }
 
-    let exclusive_prefix = running_sum;
-    let inclusive_value = exclusive_prefix + local_total;
-    atomicStore(&state[stateIdx], pack_state(STATUS_INCLUSIVE, inclusive_value));
-
-    return exclusive_prefix;
+    if (tid == 0u) {
+        atomicStore(&state[stateIdx], pack_state(STATUS_INCLUSIVE, running_sum + local_total));
+    }
+    return running_sum;
 }
 
 // ============================================================================
 // Main Kernel
 // ============================================================================
-@compute @workgroup_size(256)
+@compute @workgroup_size(NT)
 fn decoupled_lookback_batched_kernel(
     @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_size) sg_size: u32
 ) {
     let tid = local_id.x;
     let block = get_workgroup_index(wg_id);
@@ -350,13 +445,14 @@ fn decoupled_lookback_batched_kernel(
         wg_globalWgOffset = wgInfo[infoBase + 6u];
         wg_dpiOffset      = wgInfo[infoBase + 7u];
     }
-    workgroupBarrier();
+    // The pair's workgroup index is read with workgroupUniformLoad, so that the lookback
+    // below, which uses subgroup operations, runs in uniform control flow.
+    let localWgIdx = workgroupUniformLoad(&wg_localWgIdx);
 
     let pairAStart     = wg_pairAStart;
     let pairALen       = wg_pairALen;
     let pairBStart     = wg_pairBStart;
     let pairBLen       = wg_pairBLen;
-    let localWgIdx     = wg_localWgIdx;
     let pairNumWg      = wg_pairNumWg;
     let globalWgOffset = wg_globalWgOffset;
     let dpiOff         = wg_dpiOffset;
@@ -386,9 +482,7 @@ fn decoupled_lookback_batched_kernel(
         let b_start = a_count2 + 2u + select(0u, 1u, extended);
 
         wg_a0 = a0;
-        wg_a1 = a1;
         wg_b0 = b0;
-        wg_b1 = b1;
         wg_a_count = a_count2;
         wg_b_count = b_count2;
         wg_b_start = b_start;
@@ -406,7 +500,7 @@ fn decoupled_lookback_batched_kernel(
     let bit0 = wg_bit0;
 
     // ========================================================================
-    // Step 2: Load data with pair offsets
+    // Step 2: Load data into workgroup memory with sentinels
     // ========================================================================
     let a_load_count = a_count2 + select(0u, 1u, extended);
     let b_load_count = b_count2 + select(0u, 1u, extended);
@@ -416,7 +510,7 @@ fn decoupled_lookback_batched_kernel(
     workgroupBarrier();
 
     // ========================================================================
-    // Step 3: Local Balanced Path
+    // Step 3: Each invocation finds its starting position using Local BalancedPath
     // ========================================================================
     let partition_size = a_count2 + b_count2;
     let diag_start = i32(VT * tid) - i32(bit0);
@@ -431,7 +525,7 @@ fn decoupled_lookback_batched_kernel(
     let b0tid = u32(max(0, b0tid_true));
 
     // ========================================================================
-    // Step 4: Serial intersection count (no output write)
+    // Step 4: Serial set operation count (no output write)
     // ========================================================================
     let local_count = serial_set_operation_count(
         a0tid, a_count2,
@@ -440,24 +534,30 @@ fn decoupled_lookback_batched_kernel(
     );
 
     // ========================================================================
-    // Step 5: Workgroup exclusive scan
+    // Step 5: Workgroup sum (valid in invocation 0, the only one that uses it)
     // ========================================================================
-    var wg_total: u32 = 0u;
-    let local_offset = workgroup_exclusive_scan_with_total(tid, local_count, &wg_total);
+    let wg_total = workgroup_sum(tid, local_count, sg_lane, sg_size);
 
     // ========================================================================
     // Step 6: Decoupled Lookback (pair-bounded)
     // ========================================================================
     let myStateIdx = globalWgOffset + localWgIdx;
 
-    if (tid == 0u) {
-        wg_local_total = wg_total;
-        wg_exclusive_prefix = decoupled_lookback_batched(myStateIdx, globalWgOffset, wg_total);
-
-        // Last workgroup of this pair: write count to per-pair output
-        if (localWgIdx == pairNumWg - 1u) {
-            let pairTotal = wg_exclusive_prefix + wg_total;
-            pairCounts[pairIdPerWg[block]] = pairTotal;
+    if (localWgIdx == 0u) {
+        if (tid == 0u) {
+            // First workgroup in this pair
+            atomicStore(&state[myStateIdx], pack_state(STATUS_INCLUSIVE, wg_total));
+            if (pairNumWg == 1u) {
+                pairCounts[pairIdPerWg[block]] = wg_total;
+            }
+        }
+    } else {
+        let prefix = decoupled_lookback_batched(myStateIdx, globalWgOffset, wg_total, tid, sg_lane, sg_size);
+        if (tid == 0u) {
+            // Last workgroup of this pair: write count to per-pair output
+            if (localWgIdx == pairNumWg - 1u) {
+                pairCounts[pairIdPerWg[block]] = prefix + wg_total;
+            }
         }
     }
     // No Step 7 (scatter) needed - we only count, don't write elements

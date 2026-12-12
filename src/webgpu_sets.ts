@@ -10,7 +10,7 @@
  *   const { resultKeys, resultValues, totalCount } = await sets.intersectionByKey(kA, vA, kB, vB);
  */
 
-import { setOpMode } from './utils';
+import { setOpMode, dpiSubgroupSize } from './utils';
 import computeDiagonalsShader from './balanced_path/common/balanced_path_biased.wgsl';
 import lookbackShaderBase from './balanced_path/common/not_by_key/set_availability_decoupled_lookback.wgsl';
 import lookbackByKeyShaderBase from './balanced_path/common/by_key/set_availability_decoupled_lookback_by_key.wgsl';
@@ -322,7 +322,7 @@ export class WebGPUSets {
         const dispatchX = Math.min(numWg, MAXWORKGROUP);
         const dispatchY = Math.ceil(numWg / MAXWORKGROUP);
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);
@@ -442,7 +442,7 @@ export class WebGPUSets {
         const dispatchX = Math.min(numWg, MAXWORKGROUP);
         const dispatchY = Math.ceil(numWg / MAXWORKGROUP);
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);

@@ -13,7 +13,7 @@
 
 import TimestampQueryManager from '../../TimestampQueryManager';
 import { ExclusiveScanPipeline } from '../../balanced_path/common/prefix_sum/exclusive_scan';
-import { setOpMode, setIntersectionCPUByKey } from '../../utils';
+import { setOpMode, setIntersectionCPUByKey, dpiSubgroupSize } from '../../utils';
 
 import filterMarkShader from './q12_filter_mark.wgsl';
 import filterScatterShader from './q12_filter_scatter.wgsl';
@@ -178,7 +178,7 @@ export async function runTPCHQ12Test(device: GPUDevice): Promise<void> {
             const jALen = jAKeys.length, jBLen = jBKeys.length;
             const joinNumWg = Math.ceil((jALen + jBLen) / NV);
             const joinMaxOut = Math.min(jALen, jBLen);
-            const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+            const subgroupSize = dpiSubgroupSize(device);
             const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
             const dpiBlocks = Math.ceil(joinNumWg / subgroupsPerWg);
             const dpiDX = Math.min(dpiBlocks, MAX_DISPATCH_X), dpiDY = Math.ceil(dpiBlocks / MAX_DISPATCH_X);

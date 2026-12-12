@@ -7,15 +7,98 @@
 
 import TimestampQueryManager from '../../../TimestampQueryManager';
 import { gpuPreheat } from '../../../gpu_preheat';
-import { setOpMode } from '../../../utils';
 import computeDiagonalsShader from '../balanced_path_biased.wgsl';
 import lookbackShaderBase from './set_availability_decoupled_lookback.wgsl';
+import { dpiSubgroupSize } from '../../../utils';
 
 export const MAXWORKGROUP = 65535;
+// Tile of the 4-step pipeline's Count and Write kernels, and the default NV of
+// balanced_path_biased.wgsl. The 2-step Lookback kernel has its own tile (LookbackTile).
 export const NT = 256;
 export const VT = 12;
 export const NV = NT * VT;  // 3072
 export const DPI_WG_SIZE = 256;
+
+/**
+ * Tile of the 2-step Lookback kernel (set_availability_decoupled_lookback.wgsl):
+ * nt invocations per workgroup, vt values per invocation, nv = nt * vt keys per workgroup.
+ */
+export interface LookbackTile {
+    nt: number;
+    vt: number;
+    nv: number;
+}
+
+export const LOOKBACK_VT = 15;
+
+/** Workgroup memory of the Lookback kernel with nt invocations: keys and sentinels, scan slots, 12 words of scalars. */
+export function lookbackWorkgroupBytes(nt: number): number {
+    return (nt * LOOKBACK_VT + LOOKBACK_VT + 6 + nt / 4 + 12) * 4;
+}
+
+/**
+ * 512 x 15 where the device allows 512 invocations per workgroup and the workgroup memory
+ * (the WebGPU defaults are 256 and 16 KB, so the device must be requested with higher limits),
+ * otherwise 256 x 15, which fits the defaults.
+ */
+export function selectLookbackTile(limits: GPUSupportedLimits): LookbackTile {
+    const fits512 = limits.maxComputeInvocationsPerWorkgroup >= 512
+        && limits.maxComputeWorkgroupSizeX >= 512
+        && limits.maxComputeWorkgroupStorageSize >= lookbackWorkgroupBytes(512);
+    const nt = fits512 ? 512 : 256;
+    return { nt, vt: LOOKBACK_VT, nv: nt * LOOKBACK_VT };
+}
+
+function replaceOnce(code: string, from: string, to: string): string {
+    const pos = code.indexOf(from);
+    if (pos < 0 || code.indexOf(from, pos + 1) >= 0) {
+        throw new Error(`expected exactly one "${from}" in a shader`);
+    }
+    return code.slice(0, pos) + to + code.slice(pos + from.length);
+}
+
+/**
+ * A DPI shader (balanced_path_biased.wgsl, or a batched one) with the diagonal spacing of a tile.
+ * These shaders define `const NV: u32 = NT * VT;` with the 256 x 12 tile by default.
+ */
+export function setDpiNv(code: string, tile: LookbackTile): string {
+    return replaceOnce(code, 'const NV: u32 = NT * VT;', `const NV: u32 = ${tile.nv}u;`);
+}
+
+/** balanced_path_biased.wgsl with the diagonal spacing of a tile. */
+export function dpiShaderCode(tile: LookbackTile): string {
+    return setDpiNv(computeDiagonalsShader, tile);
+}
+
+/**
+ * A kernel with the 512 x 15 tile (the Lookback kernel, and the 4-step Count and Write kernels)
+ * for an operation and a tile: OP_MODE and NT substituted.
+ */
+export function tileKernelCode(base: string, tile: LookbackTile, opMode: number): string {
+    if (tile.vt !== LOOKBACK_VT) throw new Error(`the kernels are unrolled for VT = ${LOOKBACK_VT}`);
+    const code = replaceOnce(base, 'const OP_MODE: u32 = 0u;', `const OP_MODE: u32 = ${opMode}u;`);
+    return replaceOnce(code, 'const NT: u32 = 512u;', `const NT: u32 = ${tile.nt}u;`);
+}
+
+/** The tile before the 512 x 15 one; batched callers run their `_256x12` kernels for it (comparison runs). */
+export const LEGACY_TILE: LookbackTile = { nt: 256, vt: 12, nv: 3072 };
+
+/**
+ * Tile named by a URL parameter, for comparison runs: "256x12" (the kernels before the
+ * 512 x 15 tile), "256" or "512" (the 512 x 15 kernels with that NT); undefined for none.
+ */
+export function parseTileParam(value: string | null): LookbackTile | undefined {
+    if (value === null || value === '') return undefined;
+    if (value === '256x12') return LEGACY_TILE;
+    const nt = parseInt(value, 10);
+    if (nt !== 256 && nt !== 512) throw new Error(`tile must be 256x12, 256 or 512, not ${value}`);
+    return { nt, vt: LOOKBACK_VT, nv: nt * LOOKBACK_VT };
+}
+
+/** Shader code of the 2-step pipeline for a tile and operation: DPI with the tile's NV, and the Lookback kernel. */
+export function twoPhaseShaderCode(tile: LookbackTile, opMode: number): { dpi: string; lookback: string } {
+    return { dpi: dpiShaderCode(tile), lookback: tileKernelCode(lookbackShaderBase, tile, opMode) };
+}
 
 /** Max possible output size for each operation. */
 export function getMaxOutputSize(opMode: number, aLen: number, bLen: number): number {
@@ -36,19 +119,27 @@ export class TwoPhasePipelineTester {
     private timestampQueryManager: TimestampQueryManager;
     private label: string;
     private opMode: number;
+    /** Tile of the Lookback kernel on this device. */
+    public readonly tile: LookbackTile;
 
     private diagPipeline: GPUComputePipeline;
     private diagBindGroupLayout: GPUBindGroupLayout;
     private lookbackPipeline: GPUComputePipeline;
     private lookbackBindGroupLayout: GPUBindGroupLayout;
 
-    constructor(device: GPUDevice, timestampQueryManager: TimestampQueryManager, label: string, opMode: number) {
+    /**
+     * tile overrides the device's tile (selectLookbackTile), and lookbackPatch edits the Lookback
+     * kernel's code. Both exist for two_phase_validate.ts, which forces the paths other devices take.
+     */
+    constructor(device: GPUDevice, timestampQueryManager: TimestampQueryManager, label: string, opMode: number,
+                tile?: LookbackTile, lookbackPatch?: (code: string) => string) {
         this.device = device;
         this.timestampQueryManager = timestampQueryManager;
         this.label = label;
         this.opMode = opMode;
-
-        const lookbackShader = setOpMode(lookbackShaderBase, opMode);
+        this.tile = tile ?? selectLookbackTile(device.limits);
+        const shaders = twoPhaseShaderCode(this.tile, opMode);
+        if (lookbackPatch) shaders.lookback = lookbackPatch(shaders.lookback);
 
         // DPI bind group layout
         this.diagBindGroupLayout = device.createBindGroupLayout({
@@ -67,7 +158,7 @@ export class TwoPhasePipelineTester {
             label: `${label} DPI pipeline`,
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.diagBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: computeDiagonalsShader }),
+                module: device.createShaderModule({ label: `${label} DPI`, code: shaders.dpi }),
                 entryPoint: 'compute_diagonals'
             }
         });
@@ -92,7 +183,7 @@ export class TwoPhasePipelineTester {
             label: `${label} Decoupled Lookback pipeline`,
             layout: device.createPipelineLayout({ bindGroupLayouts: [this.lookbackBindGroupLayout] }),
             compute: {
-                module: device.createShaderModule({ code: lookbackShader }),
+                module: device.createShaderModule({ label: `${label} Lookback`, code: shaders.lookback }),
                 entryPoint: 'decoupled_lookback_kernel'
             }
         });
@@ -103,9 +194,12 @@ export class TwoPhasePipelineTester {
         bKeys: Uint32Array,
         iterations: number,
         warmup: number,
-        preheatMs: number = 0
+        preheatMs: number = 0,
+        readOutput: boolean = false
     ): Promise<{
         totalCount: number;
+        /** The first totalCount output keys of the last run, when readOutput is set. */
+        output?: Uint32Array;
         timing: {
             dpiMs: number;
             lookbackMs: number;
@@ -131,7 +225,7 @@ export class TwoPhasePipelineTester {
             };
         }
 
-        const numWg = Math.ceil(total / NV);
+        const numWg = Math.ceil(total / this.tile.nv);
         const maxOutputSize = getMaxOutputSize(this.opMode, a_len, b_len);
 
         // Create input buffers
@@ -207,7 +301,7 @@ export class TwoPhasePipelineTester {
         const dispatchX = Math.min(numWg, MAXWORKGROUP);
         const dispatchY = Math.ceil(numWg / MAXWORKGROUP);
 
-        const subgroupSize = (device.adapterInfo as any)?.subgroupSize || 32;
+        const subgroupSize = dpiSubgroupSize(device);
         const subgroupsPerWg = DPI_WG_SIZE / subgroupSize;
         const dpiBlocks = Math.ceil(numWg / subgroupsPerWg);
         const dpiDispatchX = Math.min(dpiBlocks, MAXWORKGROUP);
@@ -314,6 +408,19 @@ export class TwoPhasePipelineTester {
         const totalCount = new Uint32Array(totalCountReadback.getMappedRange().slice(0))[0];
         totalCountReadback.unmap();
 
+        let output: Uint32Array | undefined;
+        if (readOutput) {
+            const bytes = Math.max(totalCount, 1) * 4;
+            const outputReadback = device.createBuffer({ size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            readEncoder = device.createCommandEncoder();
+            if (totalCount > 0) readEncoder.copyBufferToBuffer(bufferOutput, 0, outputReadback, 0, totalCount * 4);
+            device.queue.submit([readEncoder.finish()]);
+            await outputReadback.mapAsync(GPUMapMode.READ);
+            output = new Uint32Array(outputReadback.getMappedRange(0, bytes).slice(0, totalCount * 4));
+            outputReadback.unmap();
+            outputReadback.destroy();
+        }
+
         // Cleanup
         bufferA.destroy();
         bufferB.destroy();
@@ -328,6 +435,7 @@ export class TwoPhasePipelineTester {
 
         return {
             totalCount,
+            output,
             timing: {
                 dpiMs: avg(dpiTimes),
                 lookbackMs: avg(lookbackTimes),

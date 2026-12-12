@@ -1,5 +1,5 @@
 // ============================================================================
-// Unified Set Availability - Decoupled Lookback (Sentinel + VT=12)
+// Unified Set Availability - Decoupled Lookback (Sentinel, 512 x 15 tile)
 //
 // Single-pass approach using Decoupled Lookback for prefix sum computation.
 // Combines Count + Scan + Write in one kernel.
@@ -10,6 +10,12 @@
 //   2 = union        (A ∪ B)
 //   3 = sym_difference ((A\B) ∪ (B\A))
 //
+// Tile: NT = 512 invocations per workgroup, VT = 15 values per invocation, NV = 7680 keys.
+// The host (two_phase_pipeline.ts, set_intersection_cpp/main.cpp) sets NT to 256 on devices
+// that allow fewer than 512 invocations per workgroup or too little workgroup memory, and
+// gives balanced_path_biased.wgsl this NV.
+// The loads and the compaction below are unrolled for VT = 15.
+//
 // Sentinel optimization applied:
 // - Add sentinel values at boundaries to eliminate bounds checking in binary search
 // - NEG_INF (0) at start, POS_INF (0xFFFFFFFF) at end of each array section
@@ -17,13 +23,19 @@
 //
 // Flow:
 // 1. Read partition boundaries from DPI
-// 2. Load A and B data into shared memory with sentinels
-// 3. Each thread runs Local BalancedPath to find its starting position
-// 4. Each thread runs SerialSetOperation to get results
-// 5. Workgroup exclusive scan to compute local offsets and total
-// 6. Thread 0 performs Decoupled Lookback to get global offset
-// 7. All threads scatter results to output
+// 2. Load A and B data into workgroup memory with sentinels
+// 3. Each invocation runs Local BalancedPath to find its starting position
+// 4. Each invocation runs SerialSetOperation to get results
+// 5. Workgroup exclusive scan: a scan within every subgroup, then a scan of the subgroup totals
+// 6. Decoupled Lookback by subgroup 0, which reads one predecessor per lane in each round
+// 7. Results are compacted in workgroup memory, then the workgroup writes its output contiguously
+//
+// Subgroups are taken to hold consecutive invocations (subgroup id = local index / subgroup
+// size), as in balanced_path_biased.wgsl. WGSL requires subgroup operations in uniform
+// control flow, so every invocation calls them and only the relevant lanes use the results.
 // ============================================================================
+
+enable subgroups;
 
 // ============================================================================
 // Operation Mode (override via string replacement in TypeScript)
@@ -47,9 +59,14 @@ const OP_MODE: u32 = 0u;
 // ============================================================================
 // Constants
 // ============================================================================
-const NT: u32 = 256u;           // Threads per workgroup
-const VT: u32 = 12u;            // Values per thread
-const NV: u32 = NT * VT;        // Total elements per workgroup = 3072
+const NT: u32 = 512u;           // Invocations per workgroup (the host may replace it by 256u)
+const VT: u32 = 15u;            // Values per invocation (the unrolled code below assumes 15)
+const NV: u32 = NT * VT;        // Keys per workgroup = 7680
+
+// Keys of A and B with their four sentinels, and the slack the serial merge may read past them.
+const KEYS_SIZE: u32 = NV + VT + 6u;
+// Subgroup totals of the workgroup scan: NT / subgroup size of them, for subgroups of 4 or more.
+const SCAN_SLOTS: u32 = NT / 4u;
 
 const STAR_MASK: u32 = 0x80000000u;
 const INDEX_MASK: u32 = 0x7FFFFFFFu;
@@ -69,7 +86,7 @@ const POS_INF: u32 = 0xFFFFFFFFu;
 const NEG_INF: u32 = 0u;
 
 // ============================================================================
-// Shared Memory Layout with Sentinels
+// Workgroup Memory Layout with Sentinels
 // ============================================================================
 // keys_shared: A data + B data with sentinel slots
 //   keys_shared[0]                               = NEG_INF (A leading sentinel)
@@ -78,25 +95,23 @@ const NEG_INF: u32 = 0u;
 //   keys_shared[b_start]                         = NEG_INF (B leading sentinel)
 //   keys_shared[b_start+1 .. b_start+b_count+1)  = B data (offset +1)
 //   keys_shared[b_start+b_count+1]               = POS_INF (B trailing sentinel)
-//
-// Total size: NV + VT + 2 + 4 = 3090
-var<workgroup> keys_shared: array<u32, 3090>;
+// After the merge, keys_shared[0 .. wg_total) holds the workgroup's compacted results.
+var<workgroup> keys_shared: array<u32, KEYS_SIZE>;
 
 // Workgroup-level variables
 var<workgroup> wg_a0: u32;
-var<workgroup> wg_a1: u32;
 var<workgroup> wg_b0: u32;
-var<workgroup> wg_b1: u32;
 var<workgroup> wg_a_count: u32;
 var<workgroup> wg_b_count: u32;
 var<workgroup> wg_b_start: u32;
 var<workgroup> wg_extended: bool;
 var<workgroup> wg_bit0: u32;
 
-// For workgroup-level scan
-var<workgroup> shared_scan: array<u32, NT>;
-var<workgroup> wg_local_total: u32;
+var<workgroup> shared_scan: array<u32, SCAN_SLOTS>;
 var<workgroup> wg_exclusive_prefix: u32;
+// Result of one lookback round, double-buffered by round parity:
+// x = sum of the window up to the nearest inclusive predecessor, y = 1 if one was found.
+var<workgroup> wg_lookback_round: array<vec2<u32>, 2>;
 
 // ============================================================================
 // State Pack/Unpack Functions
@@ -120,9 +135,27 @@ fn get_workgroup_index(wg_id: vec3<u32>) -> u32 {
     return wg_id.x + wg_id.y * MAX_DISPATCH_X;
 }
 
+// Lowest set lane of a subgroupBallot result (subgroups of up to 128), or sg_sz if none.
+fn ballot_find_first(ballot: vec4<u32>, sg_sz: u32) -> u32 {
+    if (ballot.x != 0u) {
+        return countTrailingZeros(ballot.x);
+    }
+    if (sg_sz > 32u && ballot.y != 0u) {
+        return 32u + countTrailingZeros(ballot.y);
+    }
+    if (sg_sz > 64u && ballot.z != 0u) {
+        return 64u + countTrailingZeros(ballot.z);
+    }
+    if (sg_sz > 96u && ballot.w != 0u) {
+        return 96u + countTrailingZeros(ballot.w);
+    }
+    return sg_sz;
+}
+
 // ============================================================================
 // DeviceLoad2ToShared: Cooperative loading with sentinels
-// Data is offset by +1 to make room for leading sentinel
+// Data is offset by +1 to make room for leading sentinel.
+// VT = 15 conditional loads per array at stride NT, unrolled.
 // ============================================================================
 fn device_load_2_to_shared(
     tid: u32,
@@ -132,7 +165,7 @@ fn device_load_2_to_shared(
     b_load_count: u32,
     b_shared_start: u32
 ) {
-    // Write sentinels (only thread 0)
+    // Write sentinels (only invocation 0)
     if (tid == 0u) {
         keys_shared[0] = NEG_INF;                        // A leading sentinel
         keys_shared[a_load_count + 1u] = POS_INF;        // A trailing sentinel
@@ -140,118 +173,69 @@ fn device_load_2_to_shared(
         keys_shared[b_shared_start + b_load_count + 1u] = POS_INF;  // B trailing sentinel
     }
 
-    // Load A elements: unrolled 12 iterations, with +1 offset for sentinel
-    if (tid < a_load_count) {
-        keys_shared[tid + 1u] = a[a_global_offset + tid];
-    }
-    if (tid + 256u < a_load_count) {
-        keys_shared[tid + 257u] = a[a_global_offset + tid + 256u];
-    }
-    if (tid + 512u < a_load_count) {
-        keys_shared[tid + 513u] = a[a_global_offset + tid + 512u];
-    }
-    if (tid + 768u < a_load_count) {
-        keys_shared[tid + 769u] = a[a_global_offset + tid + 768u];
-    }
-    if (tid + 1024u < a_load_count) {
-        keys_shared[tid + 1025u] = a[a_global_offset + tid + 1024u];
-    }
-    if (tid + 1280u < a_load_count) {
-        keys_shared[tid + 1281u] = a[a_global_offset + tid + 1280u];
-    }
-    if (tid + 1536u < a_load_count) {
-        keys_shared[tid + 1537u] = a[a_global_offset + tid + 1536u];
-    }
-    if (tid + 1792u < a_load_count) {
-        keys_shared[tid + 1793u] = a[a_global_offset + tid + 1792u];
-    }
-    if (tid + 2048u < a_load_count) {
-        keys_shared[tid + 2049u] = a[a_global_offset + tid + 2048u];
-    }
-    if (tid + 2304u < a_load_count) {
-        keys_shared[tid + 2305u] = a[a_global_offset + tid + 2304u];
-    }
-    if (tid + 2560u < a_load_count) {
-        keys_shared[tid + 2561u] = a[a_global_offset + tid + 2560u];
-    }
-    if (tid + 2816u < a_load_count) {
-        keys_shared[tid + 2817u] = a[a_global_offset + tid + 2816u];
-    }
+    // Load A elements, with +1 offset for the sentinel
+    if (tid < a_load_count) { keys_shared[tid + 1u] = a[a_global_offset + tid]; }
+    if (tid + NT < a_load_count) { keys_shared[tid + NT + 1u] = a[a_global_offset + tid + NT]; }
+    if (tid + 2u * NT < a_load_count) { keys_shared[tid + 2u * NT + 1u] = a[a_global_offset + tid + 2u * NT]; }
+    if (tid + 3u * NT < a_load_count) { keys_shared[tid + 3u * NT + 1u] = a[a_global_offset + tid + 3u * NT]; }
+    if (tid + 4u * NT < a_load_count) { keys_shared[tid + 4u * NT + 1u] = a[a_global_offset + tid + 4u * NT]; }
+    if (tid + 5u * NT < a_load_count) { keys_shared[tid + 5u * NT + 1u] = a[a_global_offset + tid + 5u * NT]; }
+    if (tid + 6u * NT < a_load_count) { keys_shared[tid + 6u * NT + 1u] = a[a_global_offset + tid + 6u * NT]; }
+    if (tid + 7u * NT < a_load_count) { keys_shared[tid + 7u * NT + 1u] = a[a_global_offset + tid + 7u * NT]; }
+    if (tid + 8u * NT < a_load_count) { keys_shared[tid + 8u * NT + 1u] = a[a_global_offset + tid + 8u * NT]; }
+    if (tid + 9u * NT < a_load_count) { keys_shared[tid + 9u * NT + 1u] = a[a_global_offset + tid + 9u * NT]; }
+    if (tid + 10u * NT < a_load_count) { keys_shared[tid + 10u * NT + 1u] = a[a_global_offset + tid + 10u * NT]; }
+    if (tid + 11u * NT < a_load_count) { keys_shared[tid + 11u * NT + 1u] = a[a_global_offset + tid + 11u * NT]; }
+    if (tid + 12u * NT < a_load_count) { keys_shared[tid + 12u * NT + 1u] = a[a_global_offset + tid + 12u * NT]; }
+    if (tid + 13u * NT < a_load_count) { keys_shared[tid + 13u * NT + 1u] = a[a_global_offset + tid + 13u * NT]; }
+    if (tid + 14u * NT < a_load_count) { keys_shared[tid + 14u * NT + 1u] = a[a_global_offset + tid + 14u * NT]; }
 
-    // Load B elements: unrolled 12 iterations, with +1 offset for sentinel
-    if (tid < b_load_count) {
-        keys_shared[b_shared_start + tid + 1u] = b[b_global_offset + tid];
-    }
-    if (tid + 256u < b_load_count) {
-        keys_shared[b_shared_start + tid + 257u] = b[b_global_offset + tid + 256u];
-    }
-    if (tid + 512u < b_load_count) {
-        keys_shared[b_shared_start + tid + 513u] = b[b_global_offset + tid + 512u];
-    }
-    if (tid + 768u < b_load_count) {
-        keys_shared[b_shared_start + tid + 769u] = b[b_global_offset + tid + 768u];
-    }
-    if (tid + 1024u < b_load_count) {
-        keys_shared[b_shared_start + tid + 1025u] = b[b_global_offset + tid + 1024u];
-    }
-    if (tid + 1280u < b_load_count) {
-        keys_shared[b_shared_start + tid + 1281u] = b[b_global_offset + tid + 1280u];
-    }
-    if (tid + 1536u < b_load_count) {
-        keys_shared[b_shared_start + tid + 1537u] = b[b_global_offset + tid + 1536u];
-    }
-    if (tid + 1792u < b_load_count) {
-        keys_shared[b_shared_start + tid + 1793u] = b[b_global_offset + tid + 1792u];
-    }
-    if (tid + 2048u < b_load_count) {
-        keys_shared[b_shared_start + tid + 2049u] = b[b_global_offset + tid + 2048u];
-    }
-    if (tid + 2304u < b_load_count) {
-        keys_shared[b_shared_start + tid + 2305u] = b[b_global_offset + tid + 2304u];
-    }
-    if (tid + 2560u < b_load_count) {
-        keys_shared[b_shared_start + tid + 2561u] = b[b_global_offset + tid + 2560u];
-    }
-    if (tid + 2816u < b_load_count) {
-        keys_shared[b_shared_start + tid + 2817u] = b[b_global_offset + tid + 2816u];
-    }
+    // Load B elements, with +1 offset for the sentinel
+    if (tid < b_load_count) { keys_shared[b_shared_start + tid + 1u] = b[b_global_offset + tid]; }
+    if (tid + NT < b_load_count) { keys_shared[b_shared_start + tid + NT + 1u] = b[b_global_offset + tid + NT]; }
+    if (tid + 2u * NT < b_load_count) { keys_shared[b_shared_start + tid + 2u * NT + 1u] = b[b_global_offset + tid + 2u * NT]; }
+    if (tid + 3u * NT < b_load_count) { keys_shared[b_shared_start + tid + 3u * NT + 1u] = b[b_global_offset + tid + 3u * NT]; }
+    if (tid + 4u * NT < b_load_count) { keys_shared[b_shared_start + tid + 4u * NT + 1u] = b[b_global_offset + tid + 4u * NT]; }
+    if (tid + 5u * NT < b_load_count) { keys_shared[b_shared_start + tid + 5u * NT + 1u] = b[b_global_offset + tid + 5u * NT]; }
+    if (tid + 6u * NT < b_load_count) { keys_shared[b_shared_start + tid + 6u * NT + 1u] = b[b_global_offset + tid + 6u * NT]; }
+    if (tid + 7u * NT < b_load_count) { keys_shared[b_shared_start + tid + 7u * NT + 1u] = b[b_global_offset + tid + 7u * NT]; }
+    if (tid + 8u * NT < b_load_count) { keys_shared[b_shared_start + tid + 8u * NT + 1u] = b[b_global_offset + tid + 8u * NT]; }
+    if (tid + 9u * NT < b_load_count) { keys_shared[b_shared_start + tid + 9u * NT + 1u] = b[b_global_offset + tid + 9u * NT]; }
+    if (tid + 10u * NT < b_load_count) { keys_shared[b_shared_start + tid + 10u * NT + 1u] = b[b_global_offset + tid + 10u * NT]; }
+    if (tid + 11u * NT < b_load_count) { keys_shared[b_shared_start + tid + 11u * NT + 1u] = b[b_global_offset + tid + 11u * NT]; }
+    if (tid + 12u * NT < b_load_count) { keys_shared[b_shared_start + tid + 12u * NT + 1u] = b[b_global_offset + tid + 12u * NT]; }
+    if (tid + 13u * NT < b_load_count) { keys_shared[b_shared_start + tid + 13u * NT + 1u] = b[b_global_offset + tid + 13u * NT]; }
+    if (tid + 14u * NT < b_load_count) { keys_shared[b_shared_start + tid + 14u * NT + 1u] = b[b_global_offset + tid + 14u * NT]; }
 }
 
 // ============================================================================
-// Local Balanced Path - Simplified Binary Search with Sentinel Offset
-//
-// Since VT=12 < 16, get_local_biased_levels(VT) always returns 0.
-// Simplified to standard binary search for better performance.
+// Local Balanced Path - Binary Search with Sentinel Offset
 // Physical indices are +1 from logical indices.
 // ============================================================================
 
-// Standard lower_bound for A in shared memory (with sentinel offset)
+// Standard lower_bound for A in workgroup memory (with sentinel offset)
 fn lower_bound_local_a(end_exclusive: u32, key: u32) -> u32 {
     var lo: u32 = 0u;
     var hi: u32 = end_exclusive;
-
     while (lo < hi) {
         let mid = (lo + hi) >> 1u;
         if (keys_shared[mid + 1u] < key) { lo = mid + 1u; } else { hi = mid; }
     }
-
     return lo;
 }
 
-// Standard lower_bound for B in shared memory (with sentinel offset)
+// Standard lower_bound for B in workgroup memory (with sentinel offset)
 fn lower_bound_local_b(b_start: u32, end_exclusive: u32, key: u32) -> u32 {
     var lo: u32 = 0u;
     var hi: u32 = end_exclusive;
-
     while (lo < hi) {
         let mid = (lo + hi) >> 1u;
         if (keys_shared[b_start + mid + 1u] < key) { lo = mid + 1u; } else { hi = mid; }
     }
-
     return lo;
 }
 
-// Upper_bound for B in shared memory (with sentinel offset)
+// Upper_bound for B in workgroup memory (with sentinel offset)
 fn upper_bound_local_b(b_start: u32, range_begin: u32, range_end: u32, key: u32) -> u32 {
     var lo: u32 = range_begin;
     var hi: u32 = range_end;
@@ -262,11 +246,10 @@ fn upper_bound_local_b(b_start: u32, range_begin: u32, range_end: u32, key: u32)
     return lo;
 }
 
-// Basic MergePath search in shared memory (with sentinel offset)
+// Basic MergePath search in workgroup memory (with sentinel offset)
 fn merge_path_local(a_count: u32, b_start: u32, b_count: u32, diag: u32) -> u32 {
     var lo: u32 = select(0u, diag - b_count, diag > b_count);
     var hi: u32 = min(diag, a_count);
-
     while (lo < hi) {
         let mid = (lo + hi) >> 1u;
         let a_key = keys_shared[mid + 1u];
@@ -277,17 +260,11 @@ fn merge_path_local(a_count: u32, b_start: u32, b_count: u32, diag: u32) -> u32 
             hi = mid;
         }
     }
-
     return lo;
 }
 
 // Complete Balanced Path with adjustment (with sentinel offset)
-fn balanced_path_local(
-    a_count: u32,
-    b_start: u32,
-    b_count: u32,
-    diag: i32
-) -> vec2<u32> {
+fn balanced_path_local(a_count: u32, b_start: u32, b_count: u32, diag: i32) -> vec2<u32> {
     let diag_u = u32(max(0, diag));
 
     if (diag_u == 0u) {
@@ -352,8 +329,7 @@ fn serial_set_operation(
     star: u32,
     b_adjust: u32,
     extended: bool,
-    results: ptr<function, array<u32, 12>>,
-    indices: ptr<function, array<u32, 12>>
+    results: ptr<function, array<u32, VT>>
 ) -> u32 {
     var commit: u32 = 0u;
     var a_idx = a_begin;
@@ -391,11 +367,9 @@ fn serial_set_operation(
         if (OP_MODE <= 1u) {
             // intersection, difference: always output A
             (*results)[i] = a_key;
-            (*indices)[i] = a_idx;
         } else {
             // union, sym_difference: output B when B < A
             (*results)[i] = select(a_key, b_key, pB);
-            (*indices)[i] = select(a_idx, b_idx, pB);
         }
 
         // ============ OP_MODE: commit condition ============
@@ -425,90 +399,104 @@ fn serial_set_operation(
     return commit;
 }
 
-// countOneBits: using WGSL built-in function (no custom implementation needed)
-
 // ============================================================================
 // Workgroup Exclusive Scan with Total
+//
+// subgroupInclusiveAdd within every subgroup, then every subgroup scans the NT / sg_size
+// subgroup totals and picks its own prefix. One subgroup operation covers the totals when
+// there are at most sg_size of them (subgroups of 32 or more for NT = 512). With smaller
+// subgroups every invocation sums the totals in workgroup memory instead.
+// Returns (exclusive offset, total).
 // ============================================================================
-fn workgroup_exclusive_scan_with_total(tid: u32, value: u32, total_ptr: ptr<function, u32>) -> u32 {
-    shared_scan[tid] = value;
+fn workgroup_exclusive_scan_with_total(tid: u32, value: u32, sg_lane: u32, sg_size: u32) -> vec2<u32> {
+    let inclusive = subgroupInclusiveAdd(value);
+    let sg_id = tid / sg_size;
+    let num_sg = NT / sg_size;
+    if (sg_lane == sg_size - 1u) {
+        shared_scan[sg_id] = inclusive;
+    }
     workgroupBarrier();
 
-    // Inclusive scan (Hillis-Steele style)
-    for (var offset: u32 = 1u; offset < NT; offset *= 2u) {
-        var temp: u32 = 0u;
-        if (tid >= offset) {
-            temp = shared_scan[tid - offset];
+    let w = select(0u, shared_scan[min(sg_lane, num_sg - 1u)], sg_lane < num_sg);
+    let w_inclusive = subgroupInclusiveAdd(w);
+    let before = subgroupShuffle(w_inclusive, max(sg_id, 1u) - 1u);
+    var total = subgroupShuffle(w_inclusive, num_sg - 1u);
+    var sg_prefix = select(before, 0u, sg_id == 0u);
+
+    if (num_sg > sg_size) {
+        sg_prefix = 0u;
+        total = 0u;
+        for (var j: u32 = 0u; j < num_sg; j++) {
+            let t = shared_scan[j];
+            sg_prefix += select(0u, t, j < sg_id);
+            total += t;
         }
-        workgroupBarrier();
-        shared_scan[tid] += temp;
-        workgroupBarrier();
     }
-
-    // Get total (last element's inclusive value)
-    *total_ptr = shared_scan[NT - 1u];
-
-    // Convert to exclusive scan
-    if (tid == 0u) {
-        return 0u;
-    } else {
-        return shared_scan[tid - 1u];
-    }
+    return vec2<u32>(sg_prefix + inclusive - value, total);
 }
 
 // ============================================================================
-// Decoupled Lookback: Compute global exclusive prefix for this workgroup
+// Decoupled Lookback: global exclusive prefix of workgroup wg_id > 0
+//
+// In each round, lane i of subgroup 0 reads predecessor wg_id - 1 - i (minus the rounds
+// before). The nearest inclusive predecessor ends the lookback, and the subgroup sums the
+// values up to it. Called by every invocation, so that the subgroup operations and the
+// round's workgroupUniformLoad are in uniform control flow.
 // ============================================================================
-fn decoupled_lookback(wg_id: u32, local_total: u32) -> u32 {
-    var exclusive_prefix: u32 = 0u;
-
-    if (wg_id == 0u) {
-        atomicStore(&state[0u], pack_state(STATUS_INCLUSIVE, local_total));
-        return 0u;
+fn decoupled_lookback(wg_id: u32, local_total: u32, tid: u32, sg_lane: u32, sg_size: u32) -> u32 {
+    if (tid == 0u) {
+        atomicStore(&state[wg_id], pack_state(STATUS_PARTIAL, local_total));
     }
 
-    atomicStore(&state[wg_id], pack_state(STATUS_PARTIAL, local_total));
-
-    var lookback_id: i32 = i32(wg_id) - 1;
     var running_sum: u32 = 0u;
+    var window: i32 = i32(wg_id) - 1;
+    var round: u32 = 0u;
 
-    while (lookback_id >= 0) {
-        var predecessor_state: u32;
-        loop {
-            predecessor_state = atomicLoad(&state[u32(lookback_id)]);
-            let flag = unpack_flag(predecessor_state);
-            if (flag != STATUS_NOT_READY) {
-                break;
+    loop {
+        var pred = pack_state(STATUS_INCLUSIVE, 0u);
+        let idx = window - i32(sg_lane);
+        if (tid < sg_size && idx >= 0) {
+            loop {
+                pred = atomicLoad(&state[u32(idx)]);
+                if (unpack_flag(pred) != STATUS_NOT_READY) {
+                    break;
+                }
             }
         }
 
-        let flag = unpack_flag(predecessor_state);
-        let value = unpack_value(predecessor_state);
+        let ballot = subgroupBallot(unpack_flag(pred) == STATUS_INCLUSIVE);
+        let first = ballot_find_first(ballot, sg_size);
+        let value = select(0u, unpack_value(pred), sg_lane <= first);
+        let sum = subgroupAdd(value);
 
-        if (flag == STATUS_INCLUSIVE) {
-            running_sum += value;
-            break;
-        } else {
-            running_sum += value;
-            lookback_id -= 1;
+        let slot = round & 1u;
+        if (tid == 0u) {
+            wg_lookback_round[slot] = vec2<u32>(sum, select(0u, 1u, first < sg_size));
         }
+        let result = workgroupUniformLoad(&wg_lookback_round[slot]);
+        running_sum += result.x;
+        if (result.y != 0u) {
+            break;
+        }
+        window -= i32(sg_size);
+        round += 1u;
     }
 
-    exclusive_prefix = running_sum;
-
-    let inclusive_value = exclusive_prefix + local_total;
-    atomicStore(&state[wg_id], pack_state(STATUS_INCLUSIVE, inclusive_value));
-
-    return exclusive_prefix;
+    if (tid == 0u) {
+        atomicStore(&state[wg_id], pack_state(STATUS_INCLUSIVE, running_sum + local_total));
+    }
+    return running_sum;
 }
 
 // ============================================================================
 // Main Kernel
 // ============================================================================
-@compute @workgroup_size(256)
+@compute @workgroup_size(NT)
 fn decoupled_lookback_kernel(
     @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_size) sg_size: u32
 ) {
     let tid = local_id.x;
     let block = get_workgroup_index(wg_id);
@@ -518,7 +506,7 @@ fn decoupled_lookback_kernel(
     }
 
     // ========================================================================
-    // Step 1: Read partition boundaries from DPI (thread 0)
+    // Step 1: Read partition boundaries from DPI (invocation 0)
     // ========================================================================
     if (tid == 0u) {
         let bp0 = dpi[block];
@@ -539,9 +527,7 @@ fn decoupled_lookback_kernel(
         let b_start = a_count2 + 2u + select(0u, 1u, extended);
 
         wg_a0 = a0;
-        wg_a1 = a1;
         wg_b0 = b0;
-        wg_b1 = b1;
         wg_a_count = a_count2;
         wg_b_count = b_count2;
         wg_b_start = b_start;
@@ -559,7 +545,7 @@ fn decoupled_lookback_kernel(
     let bit0 = wg_bit0;
 
     // ========================================================================
-    // Step 2: Load data into shared memory with sentinels
+    // Step 2: Load data into workgroup memory with sentinels
     // ========================================================================
     let a_load_count = a_count2 + select(0u, 1u, extended);
     let b_load_count = b_count2 + select(0u, 1u, extended);
@@ -568,7 +554,7 @@ fn decoupled_lookback_kernel(
     workgroupBarrier();
 
     // ========================================================================
-    // Step 3: Each thread finds its starting position using Local BalancedPath
+    // Step 3: Each invocation finds its starting position using Local BalancedPath
     // ========================================================================
     let partition_size = a_count2 + b_count2;
     let diag_start = i32(VT * tid) - i32(bit0);
@@ -585,8 +571,7 @@ fn decoupled_lookback_kernel(
     // ========================================================================
     // Step 4: Serial set operation
     // ========================================================================
-    var results: array<u32, 12>;
-    var indices: array<u32, 12>;
+    var results: array<u32, VT>;
 
     let commit = serial_set_operation(
         a0tid,
@@ -596,49 +581,64 @@ fn decoupled_lookback_kernel(
         star,
         b_adjust,
         extended,
-        &results,
-        &indices
+        &results
     );
 
     // ========================================================================
     // Step 5: Workgroup-level exclusive scan to get local offsets and total
     // ========================================================================
     let local_count = countOneBits(commit);
-    var wg_total: u32 = 0u;
-    let local_offset = workgroup_exclusive_scan_with_total(tid, local_count, &wg_total);
+    let scan = workgroup_exclusive_scan_with_total(tid, local_count, sg_lane, sg_size);
+    let local_offset = scan.x;
+    let wg_total = scan.y;
 
     // ========================================================================
-    // Step 6: Thread 0 performs Decoupled Lookback
+    // Step 6: Decoupled Lookback
     // ========================================================================
-    if (tid == 0u) {
-        wg_local_total = wg_total;
-        wg_exclusive_prefix = decoupled_lookback(block, wg_total);
-
-        // If this is the last workgroup, store the total count
-        if (block == num_wg_total - 1u) {
-            atomicStore(&total_count[0], wg_exclusive_prefix + wg_total);
+    if (block == 0u) {
+        if (tid == 0u) {
+            atomicStore(&state[0u], pack_state(STATUS_INCLUSIVE, wg_total));
+            wg_exclusive_prefix = 0u;
+            if (num_wg_total == 1u) {
+                atomicStore(&total_count[0], wg_total);
+            }
+        }
+    } else {
+        let prefix = decoupled_lookback(block, wg_total, tid, sg_lane, sg_size);
+        if (tid == 0u) {
+            wg_exclusive_prefix = prefix;
+            // If this is the last workgroup, store the total count
+            if (block == num_wg_total - 1u) {
+                atomicStore(&total_count[0], prefix + wg_total);
+            }
         }
     }
     workgroupBarrier();
 
     // ========================================================================
-    // Step 7: Scatter results to output - Unrolled (VT=12)
+    // Step 7: Compact the results in workgroup memory, then write them contiguously.
+    // Every invocation finished reading keys_shared before the barriers of Steps 5 and 6.
     // ========================================================================
-    let global_offset = wg_exclusive_prefix + local_offset;
+    var pos = local_offset;
+    if ((commit & 0x0001u) != 0u) { keys_shared[pos] = results[0]; pos++; }
+    if ((commit & 0x0002u) != 0u) { keys_shared[pos] = results[1]; pos++; }
+    if ((commit & 0x0004u) != 0u) { keys_shared[pos] = results[2]; pos++; }
+    if ((commit & 0x0008u) != 0u) { keys_shared[pos] = results[3]; pos++; }
+    if ((commit & 0x0010u) != 0u) { keys_shared[pos] = results[4]; pos++; }
+    if ((commit & 0x0020u) != 0u) { keys_shared[pos] = results[5]; pos++; }
+    if ((commit & 0x0040u) != 0u) { keys_shared[pos] = results[6]; pos++; }
+    if ((commit & 0x0080u) != 0u) { keys_shared[pos] = results[7]; pos++; }
+    if ((commit & 0x0100u) != 0u) { keys_shared[pos] = results[8]; pos++; }
+    if ((commit & 0x0200u) != 0u) { keys_shared[pos] = results[9]; pos++; }
+    if ((commit & 0x0400u) != 0u) { keys_shared[pos] = results[10]; pos++; }
+    if ((commit & 0x0800u) != 0u) { keys_shared[pos] = results[11]; pos++; }
+    if ((commit & 0x1000u) != 0u) { keys_shared[pos] = results[12]; pos++; }
+    if ((commit & 0x2000u) != 0u) { keys_shared[pos] = results[13]; pos++; }
+    if ((commit & 0x4000u) != 0u) { keys_shared[pos] = results[14]; pos++; }
+    workgroupBarrier();
 
-    var write_pos = global_offset;
-
-    // Unrolled scatter loop - eliminates loop overhead
-    if ((commit & 0x01u) != 0u) { output[write_pos] = results[0]; write_pos++; }
-    if ((commit & 0x02u) != 0u) { output[write_pos] = results[1]; write_pos++; }
-    if ((commit & 0x04u) != 0u) { output[write_pos] = results[2]; write_pos++; }
-    if ((commit & 0x08u) != 0u) { output[write_pos] = results[3]; write_pos++; }
-    if ((commit & 0x10u) != 0u) { output[write_pos] = results[4]; write_pos++; }
-    if ((commit & 0x20u) != 0u) { output[write_pos] = results[5]; write_pos++; }
-    if ((commit & 0x40u) != 0u) { output[write_pos] = results[6]; write_pos++; }
-    if ((commit & 0x80u) != 0u) { output[write_pos] = results[7]; write_pos++; }
-    if ((commit & 0x100u) != 0u) { output[write_pos] = results[8]; write_pos++; }
-    if ((commit & 0x200u) != 0u) { output[write_pos] = results[9]; write_pos++; }
-    if ((commit & 0x400u) != 0u) { output[write_pos] = results[10]; write_pos++; }
-    if ((commit & 0x800u) != 0u) { output[write_pos] = results[11]; write_pos++; }
+    let tile_prefix = wg_exclusive_prefix;
+    for (var i = tid; i < wg_total; i += NT) {
+        output[tile_prefix + i] = keys_shared[i];
+    }
 }
